@@ -65,7 +65,7 @@ jobs:
           if [ "${KACHEL#puffer-}" != "$KACHEL" ]; then
             python kachel.py --puffer "${KACHEL#puffer-}" --ausgabe "../daten/mondschein-hoehen-$KACHEL.bin" --cache ../copernicus
           else
-            python kachel.py --kachel "$KACHEL" --ausgabe "../daten/mondschein-hoehen-$KACHEL.bin" \
+            python -u kachel.py --kachel "$KACHEL" --ausgabe "../daten/mondschein-hoehen-$KACHEL.bin" \
               --arbeitsordner ../arbeit --cache ../copernicus --quellen "${QUELLEN:-bev,bayern,schweiz,bw,elsass,niederlande,niedersachsen}"
             # Vergleich mit der veröffentlichten Fassung (nur Ausgabe)
             alt=$(curl -fsSL "https://github.com/lh1000/Mondschein-Daten/releases/latest/download/daten.json?t=$(date +%s)" | python3 -c "

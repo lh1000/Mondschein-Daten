@@ -308,26 +308,58 @@ def lade_bytes(name: str, groesse: int) -> bytes | None:
     return None
 
 
-def bayern(summen: Summen, arbeitsordner: Path, parallel: int = 12) -> None:
-    """DGM1-Kacheln parallel laden und nacheinander aufaddieren; nichts wird gespeichert."""
+def blockmittel(a: np.ndarray, faktor: int) -> np.ndarray:
+    """Mittel über faktor × faktor Pixel (Lücken = QUELL_LUECKE bleiben außen vor); Rand ohne volle Blöcke entfällt."""
+    if faktor == 1:
+        return a
+    zh, sh = a.shape[0] // faktor, a.shape[1] // faktor
+    b = a[:zh * faktor, :sh * faktor].astype(np.float32).reshape(zh, faktor, sh, faktor)
+    b[b == QUELL_LUECKE] = np.nan
+    with np.errstate(invalid="ignore"), __import__("warnings").catch_warnings():
+        __import__("warnings").simplefilter("ignore", RuntimeWarning)
+        m = np.nanmean(b, axis=(1, 3))
+    m[~np.isfinite(m)] = QUELL_LUECKE
+    return m
+
+
+def lies_bayern(aufgabe: tuple[str, int, int]) -> tuple[np.ndarray, Affine, CRS] | None:
+    """Eine Bayern-Kachel laden, decodieren und auf faktor m mitteln (in einem eigenen Prozess); `None`, wenn sie
+    sich nicht laden lässt."""
+    name, groesse, faktor = aufgabe
+    daten = lade_bytes(name, groesse)
+    if daten is None:
+        return None
+    with MemoryFile(daten) as speicher, speicher.open() as d:
+        a = d.read(1)
+        a[~np.isfinite(a)] = QUELL_LUECKE
+        t = d.transform * Affine.scale(faktor, faktor)
+        return blockmittel(a, faktor), t, d.crs or UTM32
+
+
+def bayern(summen: Summen, arbeitsordner: Path, parallel: int = 12, aufloesung: int = 1) -> None:
+    """DGM1-Kacheln parallel laden, in eigenen Prozessen decodieren und auf [aufloesung] m mitteln (1 = volle
+    Auflösung wie im Kerngebiet), dann aufaddieren; nichts wird gespeichert.
+
+    Im Hauptprozess liefen Decodieren und Aufaddieren von 1-m-Rastern nacheinander – zu langsam für eine ganze
+    Kachel (Meilenstein 40: N47E012 brach nach knapp 6 h ab).
+    """
+    from concurrent.futures import ProcessPoolExecutor
     kacheln = bayern_kacheln(arbeitsordner, summen.gitter)
     offen = [(n, g) for n, g in kacheln if n not in summen.erledigt]
     gesamt = sum(g for _, g in offen)
-    print(f"  Bayern: {len(kacheln)} Kacheln im Gebiet, offen {len(offen)} ({gesamt / 1e9:.1f} GB)")
+    print(f"  Bayern: {len(kacheln)} Kacheln im Gebiet, offen {len(offen)} ({gesamt / 1e9:.1f} GB), "
+          f"gemittelt auf {aufloesung} m", flush=True)
     zeit, geladen = time.time(), 0
     fehlend: list[str] = []
-    with ThreadPoolExecutor(parallel) as pool:
+    with ProcessPoolExecutor(parallel) as pool:
         # höchstens 4 · parallel Kacheln gleichzeitig im Speicher
         for start in range(0, len(offen), 4 * parallel):
             teil = offen[start:start + 4 * parallel]
-            for (name, groesse), daten in zip(teil, pool.map(lambda k: lade_bytes(*k), teil)):
-                if daten is None:
+            for (name, groesse), ergebnis in zip(teil, pool.map(lies_bayern, [(n, g, aufloesung) for n, g in teil])):
+                if ergebnis is None:
                     fehlend.append(name)  # Copernicus füllt die Lücke; beim nächsten Lauf erneut versucht
                     continue
-                with MemoryFile(daten) as speicher, speicher.open() as d:
-                    a = d.read(1)
-                    a[~np.isfinite(a)] = QUELL_LUECKE
-                    summen.addiere(a, d.transform, d.crs or UTM32)
+                summen.addiere(*ergebnis)
                 summen.fertig(name)
                 geladen += groesse
             summen.sichern()
@@ -336,7 +368,7 @@ def bayern(summen: Summen, arbeitsordner: Path, parallel: int = 12) -> None:
                 rate = geladen / max(1e-9, time.time() - zeit)
                 rest = (gesamt - geladen) / max(rate, 1)
                 print(f"    {fertig}/{len(offen)} Kacheln, {geladen / 1e9:.1f} GB, "
-                      f"{rate / 1e6:.1f} MB/s, noch ca. {rest / 60:.0f} min")
+                      f"{rate / 1e6:.1f} MB/s, noch ca. {rest / 60:.0f} min", flush=True)
     if fehlend:
         print(f"  Bayern: {len(fehlend)} Kacheln nicht ladbar, dort Copernicus: {' '.join(fehlend[:20])}")
 

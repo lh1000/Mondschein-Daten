@@ -80,7 +80,7 @@ def kachel(name: str, ausgabe: Path, arbeitsordner: Path, cache: Path, quellen: 
     if "bev" in quellen:
         amtlich.oesterreich(summen, aufloesung=2 if teilung == 3 else 8)
     if "bayern" in quellen:
-        amtlich.bayern(summen, arbeitsordner)
+        amtlich.bayern(summen, arbeitsordner, aufloesung=2 if teilung == 3 else 5)
     if "schweiz" in quellen:
         amtlich.schweiz(summen)
     if "bw" in quellen:
