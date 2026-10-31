@@ -336,7 +336,7 @@ def lies_bayern(aufgabe: tuple[str, int, int]) -> tuple[np.ndarray, Affine, CRS]
         return blockmittel(a, faktor), t, d.crs or UTM32
 
 
-def bayern(summen: Summen, arbeitsordner: Path, parallel: int = 12, aufloesung: int = 1) -> None:
+def bayern(summen: Summen, arbeitsordner: Path, parallel: int = 12, aufloesung: int = 1, nur_ab: float | None = None) -> None:
     """DGM1-Kacheln parallel laden, in eigenen Prozessen decodieren und auf [aufloesung] m mitteln (1 = volle
     Auflösung wie im Kerngebiet), dann aufaddieren; nichts wird gespeichert.
 
@@ -345,9 +345,18 @@ def bayern(summen: Summen, arbeitsordner: Path, parallel: int = 12, aufloesung: 
     """
     from concurrent.futures import ProcessPoolExecutor
     kacheln = bayern_kacheln(arbeitsordner, summen.gitter)
+    if nur_ab is not None:
+        # Nur Kacheln, die nördlich von nur_ab (Grad) hineinreichen: Der Server liefert zeitweise nur 0,3 MB/s
+        # (Meilenstein 40, N47E012); der Rest kommt dann aus der bisherigen Kachel (kachel.py --basis)
+        def nord_grad(name: str) -> float:
+            e, n = (int(x) for x in re.match(r"(\d+)_(\d+)", name).groups())
+            _, b = rasterio.warp.transform(UTM32, ETRS89, [e * 1000 + 500], [n * 1000 + 1000])
+            return b[0]
+        kacheln = [(n, g) for n, g in kacheln if nord_grad(n) >= nur_ab]
     offen = [(n, g) for n, g in kacheln if n not in summen.erledigt]
     gesamt = sum(g for _, g in offen)
-    print(f"  Bayern: {len(kacheln)} Kacheln im Gebiet, offen {len(offen)} ({gesamt / 1e9:.1f} GB), "
+    print(f"  Bayern: {len(kacheln)} Kacheln im Gebiet" + (f" (nur ab {nur_ab}° N)" if nur_ab is not None else "") +
+          f", offen {len(offen)} ({gesamt / 1e9:.1f} GB), "
           f"gemittelt auf {aufloesung} m", flush=True)
     zeit, geladen = time.time(), 0
     fehlend: list[str] = []

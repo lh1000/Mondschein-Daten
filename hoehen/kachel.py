@@ -68,7 +68,10 @@ def kachelgebiet(name: str, g: dict) -> tuple[hm.Gebiet, int]:
 ALLE_QUELLEN = "bev,bayern,schweiz,bw,elsass,niederlande,niedersachsen"
 
 
-def kachel(name: str, ausgabe: Path, arbeitsordner: Path, cache: Path, quellen: set[str] = frozenset(ALLE_QUELLEN.split(","))) -> None:
+def kachel(name: str, ausgabe: Path, arbeitsordner: Path, cache: Path, quellen: set[str] = frozenset(ALLE_QUELLEN.split(",")),
+           bayern_ab: float | None = None, basis: Path | None = None) -> None:
+    """Eine Kachel; mit [bayern_ab] Bayern nur nördlich davon, mit [basis] (bisherige Kachel, gleiches Raster) füllt
+    diese die Lücken der amtlichen Daten vor Copernicus."""
     g = gebiete()
     gebiet, teilung = kachelgebiet(name, g)
     faktor = 10
@@ -80,7 +83,7 @@ def kachel(name: str, ausgabe: Path, arbeitsordner: Path, cache: Path, quellen: 
     if "bev" in quellen:
         amtlich.oesterreich(summen, aufloesung=2 if teilung == 3 else 8)
     if "bayern" in quellen:
-        amtlich.bayern(summen, arbeitsordner, aufloesung=2 if teilung == 3 else 5)
+        amtlich.bayern(summen, arbeitsordner, aufloesung=2 if teilung == 3 else 5, nur_ab=bayern_ab)
     if "schweiz" in quellen:
         amtlich.schweiz(summen)
     if "bw" in quellen:
@@ -96,9 +99,28 @@ def kachel(name: str, ausgabe: Path, arbeitsordner: Path, cache: Path, quellen: 
     gesamt = gitter.zeilen * gitter.spalten
     print(f"  amtlich abgedeckt: {100 * (1 - luecken / gesamt):.1f} %, Rest aus Copernicus")
     e = hm.Ebene(nord, west, 1, hoehen, teilung, faktor)
+    if basis is not None:
+        aus_basis(e, basis, arbeitsordner)
     hm.fuelle_luecken(e, hm.Mosaik(cache))
     hoehen.flush()
     hm.schreibe(ausgabe, [e])
+
+
+def aus_basis(e: hm.Ebene, basis: Path, arbeitsordner: Path, zeilen_je_block: int = 1024) -> None:
+    """Lücken aus der bisherigen Kachel füllen (gleiches Raster vorausgesetzt, sonst nur Hinweis)."""
+    b = hm.lies(basis, arbeitsordner / "basis")[0]
+    if (b.nord, b.west, b.schritt, b.teilung, b.faktor, b.hoehen.shape) != (e.nord, e.west, e.schritt, e.teilung, e.faktor, e.hoehen.shape):
+        print(f"  Basis {basis.name} hat ein anderes Raster – nicht verwendet")
+        return
+    gefuellt = 0
+    for z0 in range(0, e.hoehen.shape[0], zeilen_je_block):
+        z1 = min(e.hoehen.shape[0], z0 + zeilen_je_block)
+        block = np.asarray(e.hoehen[z0:z1]).copy()
+        luecke = block == hm.KEINE_DATEN
+        block[luecke] = np.asarray(b.hoehen[z0:z1])[luecke]
+        e.hoehen[z0:z1] = block
+        gefuellt += int((luecke & (block != hm.KEINE_DATEN)).sum())
+    print(f"  aus der bisherigen Kachel gefüllt: {gefuellt} Punkte")
 
 
 def puffer(gid: str, ausgabe: Path, cache: Path) -> None:
@@ -123,12 +145,14 @@ def main() -> int:
     p.add_argument("--arbeitsordner", type=Path, default=Path("arbeit"))
     p.add_argument("--cache", type=Path, default=Path("copernicus"))
     p.add_argument("--quellen", default=ALLE_QUELLEN, help="amtliche Quellen, z. B. bev,schweiz (Rest: Copernicus)")
+    p.add_argument("--bayern-ab", type=float, help="Bayern nur nördlich dieser Breite (Grad) laden")
+    p.add_argument("--basis", type=Path, help="bisherige Kachel: füllt Lücken der amtlichen Daten vor Copernicus")
     a = p.parse_args()
     beginn = time.time()
     if a.puffer:
         puffer(a.puffer, a.ausgabe, a.cache)
     else:
-        kachel(a.kachel, a.ausgabe, a.arbeitsordner, a.cache, set(a.quellen.split(",")))
+        kachel(a.kachel, a.ausgabe, a.arbeitsordner, a.cache, set(a.quellen.split(",")), a.bayern_ab, a.basis)
     print(f"fertig nach {(time.time() - beginn) / 60:.0f} min")
     return 0
 

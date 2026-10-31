@@ -11,6 +11,13 @@ on:
       quellen:
         description: "Amtliche Quellen (Rest Copernicus)"
         default: "bev,bayern,schweiz,bw,elsass,niederlande,niedersachsen"
+      bayern_ab:
+        description: "Bayern nur nördlich dieser Breite laden (z. B. 47.88; leer = ganz)"
+        default: ""
+      basis:
+        description: "Lücken der amtlichen Daten aus der veröffentlichten Kachel füllen (vor Copernicus)"
+        type: boolean
+        default: false
       veroeffentlichen:
         description: "Als Datenstand veröffentlichen (sonst nur als Artefakte)"
         type: boolean
@@ -59,19 +66,25 @@ jobs:
         env:
           KACHEL: ${{ matrix.kachel }}
           QUELLEN: ${{ inputs.quellen }}
+          BAYERN_AB: ${{ inputs.bayern_ab }}
+          BASIS: ${{ inputs.basis }}
         run: |
           mkdir -p daten
           cd hoehen
+          # Veröffentlichte Fassung der Kachel (für --basis und den Vergleich)
+          alt=$(curl -fsSL "https://github.com/lh1000/Mondschein-Daten/releases/latest/download/daten.json?t=$(date +%s)" | python3 -c "
+          import json, sys
+          print(next((d['url'] for d in json.load(sys.stdin)['dateien'] if d['name'] == 'mondschein-hoehen-$KACHEL.bin'), ''))" || true)
+          if [ -n "$alt" ]; then curl -fsSL -o ../alt.bin "$alt" || true; fi
+          extra=()
+          if [[ "$BAYERN_AB" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then extra+=(--bayern-ab "$BAYERN_AB"); fi
+          if [ "$BASIS" = "true" ] && [ -f ../alt.bin ]; then extra+=(--basis ../alt.bin); fi
           if [ "${KACHEL#puffer-}" != "$KACHEL" ]; then
             python kachel.py --puffer "${KACHEL#puffer-}" --ausgabe "../daten/mondschein-hoehen-$KACHEL.bin" --cache ../copernicus
           else
             python -u kachel.py --kachel "$KACHEL" --ausgabe "../daten/mondschein-hoehen-$KACHEL.bin" \
-              --arbeitsordner ../arbeit --cache ../copernicus --quellen "${QUELLEN:-bev,bayern,schweiz,bw,elsass,niederlande,niedersachsen}"
+              --arbeitsordner ../arbeit --cache ../copernicus --quellen "${QUELLEN:-bev,bayern,schweiz,bw,elsass,niederlande,niedersachsen}" "${extra[@]}"
             # Vergleich mit der veröffentlichten Fassung (nur Ausgabe)
-            alt=$(curl -fsSL "https://github.com/lh1000/Mondschein-Daten/releases/latest/download/daten.json?t=$(date +%s)" | python3 -c "
-          import json, sys
-          print(next((d['url'] for d in json.load(sys.stdin)['dateien'] if d['name'] == 'mondschein-hoehen-$KACHEL.bin'), ''))" || true)
-            if [ -n "$alt" ]; then curl -fsSL -o ../alt.bin "$alt" || true; fi
             python vergleich.py "../daten/mondschein-hoehen-$KACHEL.bin" ../alt.bin || true
             rm -f ../alt.bin
           fi
