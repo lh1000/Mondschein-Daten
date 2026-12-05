@@ -1,16 +1,24 @@
 # Wolkendatei aus ICON-D2 aufbereiten und als Release „wolken“ veröffentlichen (Mondschein, Meilenstein 14).
-# Sieht stündlich nach (DWD-Läufe 00, 03, …, 21 UTC, verfügbar ca. 2 h später); ist der neueste Lauf
-# schon veröffentlicht, endet der Lauf nach ca. 1 min. Stündlich, weil GitHub geplante Läufe bei hoher
-# Last auslässt oder stundenlang verschiebt. Öffentliches Repo: Actions-Minuten kostenlos.
+# DWD-Läufe 00, 03, …, 21 UTC, verfügbar ca. 2 h später. Ist der neueste Lauf schon veröffentlicht, endet
+# die Aufbereitung nach ca. 1 min.
+#
+# Zuverlässig (5.12.2026): Geplante Läufe kamen trotz stündlichem cron nur alle 7–15 h. Deshalb startet
+# jeder Lauf den nächsten selbst (Job „wecker“): Er wartet bis ca. 1 h 50 min nach dem nächsten DWD-Lauf
+# und startet den Workflow dann per workflow_dispatch mit dem eingebauten GITHUB_TOKEN (dafür ist kein
+# Secret nötig; workflow_dispatch ist die Ausnahme, die GITHUB_TOKEN auslösen darf). Ist der DWD-Lauf
+# noch nicht da, versucht er es alle 10 min wieder. Der cron alle 6 h fängt die Kette wieder ein, falls
+# sie reißt; „concurrency“ sorgt dafür, dass immer nur eine Kette läuft (ein neuer wartender Lauf
+# ersetzt den älteren). Öffentliches Repo: Actions-Minuten kostenlos.
 name: Wolken aufbereiten
 
 on:
   schedule:
-    - cron: "20 * * * *"
+    - cron: "20 */6 * * *"
   workflow_dispatch:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: wolken
@@ -20,6 +28,8 @@ jobs:
   wolken:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    outputs:
+      lauf: ${{ steps.pruefen.outputs.lauf }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -76,3 +86,33 @@ jobs:
             git commit -m "Wach halten (geplante Läufe)"
             git push
           fi
+
+  # Startet den nächsten Lauf, sobald der nächste DWD-Lauf verfügbar sein sollte
+  wecker:
+    needs: wolken
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ github.token }}
+      LAUF: ${{ needs.wolken.outputs.lauf }}
+    steps:
+      - name: Warten auf den nächsten DWD-Lauf
+        run: |
+          jetzt=$(date -u +%s)
+          if [ -n "$LAUF" ]; then
+            # Nächster Lauf 3 h nach dem neuesten, verfügbar ca. 1 h 50 min später
+            lauf=$(date -u -d "${LAUF:0:8} ${LAUF:8:2}:00" +%s)
+            ziel=$(( lauf + 3*3600 + 110*60 ))
+          else
+            ziel=$jetzt
+          fi
+          # Schon fällig (DWD verspätet) oder Lauf unbekannt: in 10 min wieder nachsehen; höchstens 5 h 30 min
+          warten=$(( ziel - jetzt ))
+          if [ $warten -lt 600 ]; then warten=600; fi
+          if [ $warten -gt 19800 ]; then warten=19800; fi
+          echo "Neuester Lauf: ${LAUF:-unbekannt}; nächster Start $(date -u -d @$(( jetzt + warten )) +%FT%TZ)"
+          sleep $warten
+
+      - name: Nächsten Lauf starten
+        run: gh api -X POST "repos/${{ github.repository }}/actions/workflows/wolken.yml/dispatches" -f ref="${{ github.ref_name }}"
