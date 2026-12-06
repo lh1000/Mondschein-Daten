@@ -1,0 +1,53 @@
+# Schummerung und Höhenlinien aller Gebiete genau auf ihr Gebiet zuschneiden (Mondschein, Meilenstein 58):
+# Die Kacheln reichten über das Gebiet hinaus und lagen dort mit fehlerhaftem Gelände über der Nachbarregion
+# (dunkle senkrechte Streifen auf der Karte). Lädt die Dateien des neuesten Datenstands, schneidet sie mit
+# karte/zuschneiden.py auf die Gebiete aus daten.json zu und veröffentlicht sie neu.
+name: Gebiete zuschneiden
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daten
+  cancel-in-progress: false
+
+jobs:
+  zuschneiden:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Pakete
+        run: pip install numpy pillow shapely mapbox-vector-tile pmtiles
+      - name: Dateien laden
+        run: |
+          mkdir -p roh daten
+          curl -fsSL -o roh/daten.json "https://github.com/${{ github.repository }}/releases/latest/download/daten.json"
+          python3 - <<'PY' > urls.txt
+          import json, sys
+          sys.path.insert(0, "karte")
+          import zuschneiden as zs
+          d = json.load(open("roh/daten.json", encoding="utf-8"))
+          gebiete = {r["id"] for r in d["regionen"] if r.get("west") is not None}
+          for f in d["dateien"]:
+              if zs.region_der_datei(f["name"]) in gebiete:
+                  print(f["url"])
+          PY
+          wc -l urls.txt
+          while read -r url; do curl -fsSL --retry 4 -o "roh/$(basename "$url")" "$url"; done < urls.txt
+      - name: Zuschneiden
+        run: python3 karte/zuschneiden.py --ordner roh --liste roh/daten.json --ausgabe daten
+      - name: Veröffentlichen
+        run: |
+          rm -rf roh
+          python3 wege/veroeffentlichen.py --daten daten --stand "$(date -u +%F)"
