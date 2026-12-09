@@ -26,6 +26,12 @@ Stufe 3, Meilenstein 15). Die App liest es mit `core/.../wege/Wegenetz.kt`; die 
   Testausschnitt: `test-orte.osm` → `core/src/test/resources/wege-orte.bin`.
 - **Gipfelkreuze** (Meilenstein 38): Gipfel mit `summit:cross=yes|cross` oder mit einem eigenen Kreuz-Knoten
   (`man_made=cross`) im Umkreis von 80 m (wie in der Wander-Ebene); Merkmal im Byte 17 des Orts.
+- **Seen** (Meilenstein 81, Spiegelung im Bergsee, docs/mathe.md 29.1): Flächen `natural=water` (geschlossene Wege und
+  Multipolygone) ohne Flüsse, Kanäle, Gräben und Becken (`water=river, stream, canal, ditch, drain, wastewater, lock,
+  moat, stream_pool, fountain, basin, reflecting_pool, swimming_pool`), ab 2000 m², je äußerer Ring ein See (Inseln
+  fehlen), Ufer mit 2 m Toleranz vereinfacht. Wasserspiegel = Median des Höhenmodells an bis zu 400 Gitterpunkten im
+  See, sonst OSM `ele`. Testausschnitt: `test-seen.osm` → `core/src/test/resources/wege-seen.bin`
+  (`--gebiet 47.65,47.68,11.87,11.90 --stand 2026-12-09`).
 - **Zufahrt zu Parkplätzen** (Meilenstein 19a): Aus allen Straßen bis 0,3° um das Gebiet entsteht das
   Netz für private Autos. Gesperrt sind `motorcar`/`motor_vehicle`/`vehicle`/`access` (in dieser
   Reihenfolge, die genaueste Angabe gilt) = no, private, agricultural, forestry, destination (nur
@@ -57,12 +63,13 @@ Die Testdatei in core (Ausschnitt Bayrischzell/Wendelstein) mit `--gebiet 47.665
 
 | Abschnitt | Inhalt |
 |---|---|
-| Kopf, 64 Byte | `MSWEGE1\0`, Version (int32 = 1), Knoten N, Kanten M, Geometriepunkte P, Startpunkte S, Größe der Namen in Byte, Stand JJJJMMTT, Orte O, Beginn der Orte in Byte (alle int32), Rest 0 |
+| Kopf, 64 Byte | `MSWEGE1\0`, Version (int32 = 1), Knoten N, Kanten M, Geometriepunkte P, Startpunkte S, Größe der Namen in Byte, Stand JJJJMMTT, Orte O, Beginn der Orte in Byte, Seen L, Beginn der Seen in Byte (alle int32; Seen seit Meilenstein 81, vorher 0), Rest 0 |
 | Knoten, N × 12 Byte | Breite, Länge (int32, Mikrograd), Höhe (int32, Dezimeter) |
 | Kanten, M × 28 Byte | von, nach (int32), Länge (float32, m), Aufstieg, Abstieg von → nach (uint16, dm), Wegart, SAC 0–6, Sichtbarkeit 0–6, frei (je uint8), erster Geometriepunkt (int32), Name (int32, Byte-Index in die Namen, −1 = keiner) |
 | Geometrie, P × 4 Byte | Zwischenpunkte der Kanten der Reihe nach als Schritte (int16 Breite, int16 Länge) in 1/100 000 Grad, beginnend beim Knoten `von`, auf dieses Raster kaufmännisch gerundet; die Punkte einer Kante reichen bis zum ersten Punkt der nächsten |
 | Startpunkte, S × 20 Byte | Breite, Länge (int32, Mikrograd), Knoten (int32), Name (int32), Art (uint8: Parkplatz, Haltestelle, Bahnhof, Hütte, Seil- oder Bergbahnstation), Zufahrt (uint8, Bits: 1 keine Zufahrt, 2 nur über Maut, 4 zeitweise gesperrt; seit 28.10.2026, vorher 0), 2 Byte frei |
 | Namen | je Name Länge (uint16) und UTF-8 |
 | Orte, O × 20 Byte (seit 28.10.2026) | Breite, Länge (int32, Mikrograd), OSM-Höhe (int32, Dezimeter, −2³¹ = unbekannt), Name (int32), Art (uint8: Gipfel, Sattel/Pass, Aussichtspunkt, Hütte), Merkmale (uint8, Bit 0 = Gipfelkreuz, seit Meilenstein 38; vorher 0), 2 Byte frei. Ältere Leser kennen den Abschnitt nicht und überspringen ihn; ältere Dateien haben O = 0. |
+| Seen, L × 16 Byte (seit Meilenstein 81) | Name (int32, Byte-Index in die Namen; ohne OSM-Namen „See“), Wasserspiegel (int32, Dezimeter), erster Uferpunkt, Anzahl Uferpunkte (int32); danach alle Uferpunkte als Breite, Länge (int32, Mikrograd), je See der äußere Ring ohne Wiederholung des ersten Punkts. Ältere Leser überspringen den Abschnitt; ältere Dateien haben L = 0. |
 
 Wegart (uint8): Pfad, Fußweg, Fahrweg (`track`), Stufen, Reitweg, Klettersteig, Fußgängerzone, Straße.
