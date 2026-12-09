@@ -3,7 +3,8 @@
 Liest Geofabrik-Extrakte (.osm.pbf) und schreibt `mondschein-wege.bin`: alle Wege, Steige,
 Forst- und Nebenstraßen im Kerngebiet als Graph (Knoten = Kreuzungen und Wegenden), je Kante
 Länge, Auf- und Abstieg aus dem Höhenmodell der App, Wegart, SAC-Stufe und Sichtbarkeit, dazu die
-vereinfachte Geometrie und Startpunkte (Parkplätze, Haltestellen, Bahnhöfe, Hütten, Seilbahnstationen).
+vereinfachte Geometrie und Startpunkte (Parkplätze, Haltestellen, Bahnhöfe, Hütten, Seilbahnstationen),
+seit Meilenstein 81 auch Seen (`natural=water`) mit Wasserspiegel für die Spiegelung im Bergsee.
 Format: tools/wege/README.md; Leser in core: `io.github.lh1000.mondschein.core.wege.Wegenetz`.
 
 Kartendaten © OpenStreetMap-Mitwirkende, ODbL 1.0.
@@ -165,6 +166,12 @@ ORT_KREUZ = 1
 
 # Ein eigener Kreuz-Knoten (man_made=cross) gehört zum nächsten Gipfel im Umkreis von 80 m (wie wandern.py)
 KREUZ_ABSTAND = 80.0
+# Seen (Meilenstein 81, docs/mathe.md 29.1)
+SEE_MIN = 2000.0  # m²: kleinere Tümpel spiegeln kein Bergmotiv
+SEE_VEREINFACHUNG = 2.0  # m: Uferlinie aus OSM ist kaum genauer
+SEE_PROBEN = 400  # Höhenproben im See für den Wasserspiegel
+WASSER_NICHT = {"river", "stream", "canal", "ditch", "drain", "wastewater", "lock", "moat", "stream_pool", "fountain",
+                "basin", "reflecting_pool", "swimming_pool"}
 
 
 def gipfelkreuz(tags) -> bool:
@@ -237,6 +244,8 @@ class Sammler(osmium.SimpleHandler):
         self.orte: dict[tuple[str, int], tuple[float, float, int, str, float | None, int]] = {}
         # Eigene Kreuz-Knoten (Breite, Länge), später dem nächsten Gipfel zugeordnet
         self.kreuze: list[tuple[float, float]] = []
+        # Seen (Meilenstein 81): (Quelle, ID, Ring) → Name, OSM-Höhe, Umriss (Breite, Länge)
+        self.seen: dict[tuple[str, int, int], tuple[str, float | None, np.ndarray]] = {}
 
     def innen(self, b: float, l: float) -> bool:
         return self.g.sued <= b <= self.g.nord and self.g.west <= l <= self.g.ost
@@ -252,6 +261,22 @@ class Sammler(osmium.SimpleHandler):
         if art is None or not n.location.valid() or not self.innen(n.location.lat, n.location.lon):
             return
         self.starts[("n", n.id)] = (n.location.lat, n.location.lon, art, n.tags.get("name", ""), ist_bahnhalt(n.tags))
+
+    def area(self, a):
+        """Seen (Meilenstein 81): Flächen mit `natural=water` (ohne Flüsse, Becken), je äußerer Ring ein See."""
+        if a.tags.get("natural") != "water" or a.tags.get("water") in WASSER_NICHT:
+            return
+        try:
+            for nr, ring in enumerate(a.outer_rings()):
+                punkte = np.array([(n.lat, n.lon) for n in ring], dtype=np.float64)
+                if len(punkte) < 4 or not self.innen(float(punkte[:, 0].mean()), float(punkte[:, 1].mean())):
+                    continue
+                if flaeche(punkte) < SEE_MIN:
+                    continue
+                quelle = "w" if a.from_way() else "r"
+                self.seen[(quelle, a.orig_id(), nr)] = (a.tags.get("name", ""), ele(a.tags), punkte)
+        except osmium.InvalidLocationError:
+            return
 
     def auto_innen(self, b: np.ndarray, l: np.ndarray) -> bool:
         return bool(((b >= self.g.sued - AUTO_PUFFER) & (b <= self.g.nord + AUTO_PUFFER) &
@@ -309,6 +334,43 @@ class Sammler(osmium.SimpleHandler):
         self.wege[w.id] = Weg(ids, b, l, art, SAC.get(w.tags.get("sac_scale"), 0),
                               SICHT.get(w.tags.get("trail_visibility"), 0),
                               w.tags.get("name") or w.tags.get("ref") or "")
+
+
+def flaeche(punkte: np.ndarray) -> float:
+    """Fläche eines Rings (Breite, Länge in Grad) in m², eben genähert."""
+    y = np.radians(punkte[:, 0]) * ERDRADIUS
+    x = np.radians(punkte[:, 1]) * ERDRADIUS * math.cos(math.radians(float(punkte[:, 0].mean())))
+    return abs(float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))) / 2
+
+
+def im_ring(punkte: np.ndarray, b: np.ndarray, l: np.ndarray) -> np.ndarray:
+    """Liegen die Punkte (b, l) im Ring? Strahlverfahren wie `Bergsee.enthaelt` in core."""
+    innen = np.zeros(b.shape, dtype=bool)
+    yb, xl = punkte[:, 0], punkte[:, 1]
+    j = len(punkte) - 1
+    for i in range(len(punkte)):
+        schnitt = (yb[i] > b) != (yb[j] > b)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            xs = (xl[j] - xl[i]) * (b - yb[i]) / (yb[j] - yb[i]) + xl[i]
+        innen ^= schnitt & (l < xs)
+        j = i
+    return innen
+
+
+def seespiegel(punkte: np.ndarray, hoehen: "Hoehen", osm: float | None) -> float | None:
+    """Wasserspiegel (m): Median des Höhenmodells an bis zu SEE_PROBEN Gitterpunkten im See, sonst OSM `ele`."""
+    b0, b1 = punkte[:, 0].min(), punkte[:, 0].max()
+    l0, l1 = punkte[:, 1].min(), punkte[:, 1].max()
+    n = max(2, int(math.sqrt(SEE_PROBEN)))
+    gb, gl = np.meshgrid(np.linspace(b0, b1, n + 2)[1:-1], np.linspace(l0, l1, n + 2)[1:-1])
+    gb, gl = gb.ravel(), gl.ravel()
+    drin = im_ring(punkte, gb, gl)
+    if drin.any():
+        z = hoehen.abtasten(gb[drin], gl[drin])
+        z = z[np.isfinite(z)]
+        if len(z):
+            return float(np.median(z))
+    return osm
 
 
 def kreuze_zuordnen(sammler: "Sammler") -> None:
@@ -621,6 +683,31 @@ def main() -> int:
     mit_kreuz = sum(1 for o in sammler.orte.values() if o[5] & ORT_KREUZ)
     print(f"  {orte_anzahl} Orte mit Aussicht, davon {mit_kreuz} Gipfel mit Kreuz")
 
+    # Seen (Meilenstein 81): Abschnitt nach den Orten, im Kopf ab Byte 44 angekündigt; ältere Leser überspringen ihn
+    see_bytes = bytearray()
+    see_punkte = bytearray()
+    see_anzahl = 0
+    punkt_anzahl = 0
+    for name, osm_ele, punkte in sammler.seen.values():
+        if np.allclose(punkte[0], punkte[-1]):
+            punkte = punkte[:-1]
+        if len(punkte) < 3:
+            continue
+        ring = np.vstack([punkte, punkte[:1]])
+        behalten = [i for i in douglas_peucker(ring[:, 0], ring[:, 1], SEE_VEREINFACHUNG) if i < len(punkte)]
+        if len(behalten) < 3:
+            continue
+        punkte = punkte[behalten]
+        z = seespiegel(punkte, hoehen, osm_ele)
+        if z is None:
+            continue
+        see_bytes += struct.pack("<iiii", name_index(name or "See"), halb(z * 10), punkt_anzahl, len(punkte))
+        for b, l in punkte:
+            see_punkte += struct.pack("<ii", halb(float(b) * MIKRO), halb(float(l) * MIKRO))
+        punkt_anzahl += len(punkte)
+        see_anzahl += 1
+    print(f"  {see_anzahl} Seen mit {punkt_anzahl} Uferpunkten")
+
     stand = a.stand or dt.date.fromtimestamp(a.pbf[0].stat().st_mtime).isoformat()
     n = len(graph_ids)
     def ausgerichtet(laenge: int) -> int:
@@ -628,8 +715,9 @@ def main() -> int:
 
     orte_ab = KOPF + 12 * n + ausgerichtet(len(kanten)) + ausgerichtet(len(geometrie)) + ausgerichtet(len(start_bytes)) \
         + ausgerichtet(len(namen_bytes))
-    kopf = struct.pack("<8siiiiiiiii", MAGIC, VERSION, n, m, geo_anzahl, len(starts), len(namen_bytes),
-                       int(stand.replace("-", "")), orte_anzahl, orte_ab)
+    seen_ab = (orte_ab + ausgerichtet(len(orte_bytes))) if see_anzahl else 0
+    kopf = struct.pack("<8siiiiiiiiiii", MAGIC, VERSION, n, m, geo_anzahl, len(starts), len(namen_bytes),
+                       int(stand.replace("-", "")), orte_anzahl, orte_ab, see_anzahl, seen_ab)
     kopf += bytes(KOPF - len(kopf))
     knoten = np.zeros(n, dtype=[("b", "<i4"), ("l", "<i4"), ("z", "<i4")])
     knoten["b"] = np.floor(kb * MIKRO + 0.5)
@@ -638,12 +726,13 @@ def main() -> int:
     a.ausgabe.parent.mkdir(parents=True, exist_ok=True)
     teil = a.ausgabe.with_name(a.ausgabe.name + ".teil")
     with open(teil, "wb") as f:
-        for teilstueck in (kopf, knoten.tobytes(), kanten, geometrie, start_bytes, namen_bytes, orte_bytes):
+        for teilstueck in (kopf, knoten.tobytes(), kanten, geometrie, start_bytes, namen_bytes, orte_bytes,
+                           see_bytes + see_punkte):
             f.write(teilstueck)
             f.write(bytes(-len(teilstueck) % 4))  # 4-Byte-Grenzen
     teil.replace(a.ausgabe)
     print(f"{a.ausgabe}: {n} Knoten, {m} Kanten, {geo_anzahl} Geometriepunkte, {len(starts)} Startpunkte, "
-          f"{orte_anzahl} Orte, "
+          f"{orte_anzahl} Orte, {see_anzahl} Seen, "
           f"{a.ausgabe.stat().st_size / 1e6:.1f} MB, Stand {stand} ({time.time() - beginn:.0f} s)")
     return 0
 
