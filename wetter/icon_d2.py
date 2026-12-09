@@ -31,6 +31,15 @@ Dateiformat „MSWOLKE1“ (little endian), Zeile 0 jeder Ebene im Süden:
              die unterste Fläche absolut, darüber der Abstand zur Fläche darunter (packt 2,5-mal besser)
       Wolken: u8 [Zeile][Spalte][Fläche] Wolkenanteil in %, auf 5 % gerundet (packt 1,5-mal besser),
              255 = fehlt
+
+Optionale Zusatzdatei „MSDICKE1“ (--dicke, Meilenstein 78, docs/mathe.md 26.6), gleiche Kacheln, 2D-Felder:
+    8 B   Kennung b"MSDICKE1"
+    i64   Start des Modelllaufs, i32 Stunden H, i32 Felder F (= 4), i32 Ebenen E
+    je Ebene 5 × i32 wie oben
+    Inhaltsverzeichnis: H × E Blöcke (i64 Versatz, i32 Länge)
+    Blöcke zlib: u8 [Zeile][Spalte][Feld], Felder CLCH, CLCM, CLCL (Bedeckung in %, 5-%-Stufen) und TQI
+             (Eiswasserpfad) als q = round(10 · sqrt(g/m²)), höchstens 254; 255 = fehlt.
+Die App liest sie nur, wenn sie da ist (core: Wolkendicke); sonst rechnet sie wie bisher.
 """
 
 from __future__ import annotations
@@ -53,7 +62,10 @@ import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-import eccodes
+try:
+    import eccodes
+except ImportError:  # nur für die reinen Funktionen (Kodieren, Schreiben) ohne Download
+    eccodes = None
 import numpy as np
 
 QUELLE = "https://opendata.dwd.de/weather/nwp/icon-d2/grib"
@@ -62,6 +74,9 @@ QUELLE_V1 = "https://opendata.dwd.de/weather/nwp/v1/m/icon-d2/p"
 # Dreiecksgitter: weiter als so weit (km) von der nächsten Zelle gilt ein Gitterknoten als außerhalb
 NAECHSTE_MAX_KM = 3.0
 KENNUNG = b"MSWOLKE1"
+KENNUNG_DICKE = b"MSDICKE1"
+# Felder der Zusatzdatei (Reihenfolge im Block)
+DICKE_FELDER = ("CLCH", "CLCM", "CLCL", "TQI")
 
 # Globales 0,02°-Gitter, wie Wettergitter in core/ (Index = round(Grad / 0,02))
 WEITE = 0.02
@@ -266,6 +281,35 @@ class Ebene:
         return np.nanmean(teil, axis=(1, 3)) if mittel else teil[:, 0, :, 0]
 
 
+def dicke_kodieren(clch: np.ndarray, clcm: np.ndarray, clcl: np.ndarray, tqi: np.ndarray) -> np.ndarray:
+    """Felder einer Ebene (NaN = fehlt; CLC in %, TQI in kg/m²) → u8 [Zeile][Spalte][Feld]."""
+    def prozent(w):
+        return np.where(np.isnan(w), FEHLT, np.clip(np.round(w / STUFE) * STUFE, 0, 100))
+    q = np.where(np.isnan(tqi), FEHLT, np.clip(np.round(10 * np.sqrt(np.clip(tqi, 0, None) * 1000)), 0, 254))
+    return np.stack([prozent(clch), prozent(clcm), prozent(clcl), q], axis=-1).astype(np.uint8)
+
+
+def dicke_schreiben(ziel: Path, lauf_zeit: dt.datetime, ebenen: list["Ebene"], bloecke: list[bytes], stunden: int) -> int:
+    """Schreibt die Zusatzdatei MSDICKE1 (Blöcke je Stunde, darin je Ebene); gibt die Größe zurück."""
+    kopf = io.BytesIO()
+    kopf.write(KENNUNG_DICKE)
+    kopf.write(struct.pack("<qiii", int(lauf_zeit.timestamp()), stunden, len(DICKE_FELDER), len(ebenen)))
+    for e in ebenen:
+        kopf.write(struct.pack("<iiiii", e.i0, e.j0, e.zeilen, e.spalten, e.schritt))
+    versatz = kopf.tell() + len(bloecke) * 12
+    for b in bloecke:
+        kopf.write(struct.pack("<qi", versatz, len(b)))
+        versatz += len(b)
+    ziel.parent.mkdir(parents=True, exist_ok=True)
+    teil = ziel.with_suffix(".part")
+    with open(teil, "wb") as f:
+        f.write(kopf.getvalue())
+        for b in bloecke:
+            f.write(b)
+    teil.replace(ziel)
+    return ziel.stat().st_size
+
+
 def kacheln() -> list["Ebene"]:
     """Feine Kacheln um jedes Gesamtgebiet, dann grobe Kacheln bis 200 km, soweit nicht ganz fein."""
     gesamt = json.loads(GEBIETE.read_text(encoding="utf-8"))["gesamt"]
@@ -296,6 +340,7 @@ def main() -> None:
     p.add_argument("--stunden", type=int, default=48, help="letzte Vorhersagestunde (ICON-D2: bis 48)")
     p.add_argument("--parallel", type=int, default=16)
     p.add_argument("--quelle", choices=("v1", "alt"), default="v1", help="URL-Schema des DWD (alt endet nach dem 30.11.2026)")
+    p.add_argument("--dicke", type=Path, help="zusätzlich die Datei MSDICKE1 (CLCH, CLCM, CLCL, TQI) schreiben")
     a = p.parse_args()
 
     beginn = time.time()
@@ -322,12 +367,21 @@ def main() -> None:
 
         def ausschnitt(f, n: int, e: Ebene, mittel: bool) -> np.ndarray:
             return e.zusammenfassen(auf_ebene(f, indizes[n]), mittel)
+
+        def feld2d(param: str, t: int):
+            # 2D-Felder im neuen Schema ohne Ebenenangabe (wie CLAT/CLON); nicht gegen den Server geprüft
+            return grib_werte(laden(v1_url(param, lauf, t, None)))
     else:
         def feld(param: str, t: int, k: int):
             return grib_feld(laden(datei_url(lauf, param.lower(), t, k)))
 
         def ausschnitt(f, n: int, e: Ebene, mittel: bool) -> np.ndarray:
             return e.ausschneiden(f[0], f[1], f[2], mittel)
+
+        def feld2d(param: str, t: int):
+            p2 = param.lower()
+            return grib_feld(laden(f"{QUELLE}/{lauf[8:10]}/{p2}/icon-d2_germany_regular-lat-lon_single-level_"
+                                   f"{lauf}_{t:03d}_2d_{p2}.grib2.bz2"))
 
     # Höhen der 66 Halbflächen (feste Modellgeometrie); Flächenmitte = Mittel zweier Halbflächen
     hhl = dict(zip(range(1, 67), pool.map(lambda k: feld("HHL", 0, k), range(1, 67))))
@@ -382,15 +436,35 @@ def main() -> None:
             f.write(b)
     teil.replace(a.ziel)
     groesse = a.ziel.stat().st_size
+
+    # Zusatzdatei Dicke: Fehler dort lassen die Wolkendatei unberührt (die App fällt ohne sie zurück)
+    dicke = None
+    if a.dicke:
+        try:
+            dbloecke = []
+            for t in stunden:
+                felder = dict(zip(DICKE_FELDER, pool.map(lambda q: feld2d(q, t), DICKE_FELDER)))
+                for n, e in enumerate(ebenen):
+                    w = [ausschnitt(felder[q], n, e, True) for q in DICKE_FELDER]
+                    dbloecke.append(zlib.compress(dicke_kodieren(*w).tobytes(), 9))
+            dgroesse = dicke_schreiben(a.dicke, lauf_zeit, ebenen, dbloecke, len(stunden))
+            dicke = {"datei": a.dicke.name, "groesse": dgroesse, "sha256": hashlib.sha256(a.dicke.read_bytes()).hexdigest()}
+            print(f"{a.dicke}: {dgroesse / 1e6:.2f} MB", flush=True)
+        except Exception as fehler:  # noqa: BLE001
+            print(f"Zusatzdatei Dicke übersprungen: {fehler}", flush=True)
+
     if a.json:
-        a.json.write_text(json.dumps({
+        beschreibung = {
             "lauf": lauf,
             "lauf_utc": lauf_zeit.isoformat(),
             "stunden": len(stunden),
             "datei": a.ziel.name,
             "groesse": groesse,
             "sha256": hashlib.sha256(a.ziel.read_bytes()).hexdigest(),
-        }, indent=2), encoding="utf-8")
+        }
+        if dicke:
+            beschreibung["dicke"] = dicke
+        a.json.write_text(json.dumps(beschreibung, indent=2), encoding="utf-8")
     je_stunde = sum(len(b) for b in wolkenbloecke) / len(stunden)
     print(f"{a.ziel}: {groesse / 1e6:.1f} MB, je Stunde {je_stunde / 1e3:.0f} kB, Höhen "
           f"{sum(len(b) for b in hoehenbloecke) / 1e6:.1f} MB, {time.time() - beginn:.0f} s")

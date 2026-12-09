@@ -62,7 +62,9 @@ jobs:
         run: |
           lauf="${{ steps.pruefen.outputs.lauf }}"
           python -W ignore wetter/icon_d2.py --quelle "${{ steps.pruefen.outputs.quelle }}" --lauf "$lauf" --ziel mondschein-wolken.bin --json wolken.json \
-            || python -W ignore wetter/icon_d2.py --quelle alt --lauf "$lauf" --ziel mondschein-wolken.bin --json wolken.json
+              --dicke mondschein-wolkendicke.bin \
+            || python -W ignore wetter/icon_d2.py --quelle alt --lauf "$lauf" --ziel mondschein-wolken.bin --json wolken.json \
+              --dicke mondschein-wolkendicke.bin
 
       - name: Veröffentlichen
         if: steps.pruefen.outputs.fertig != 'ja'
@@ -73,6 +75,8 @@ jobs:
           fi
           # Erst die Datei, dann die Beschreibung: wolken.json zeigt nie auf eine fehlende Datei
           gh release upload wolken mondschein-wolken.bin --clobber
+          # Zusatzdatei Dicke (Meilenstein 78, optional): nur, wenn icon_d2.py sie geschrieben hat
+          if [ -f mondschein-wolkendicke.bin ]; then gh release upload wolken mondschein-wolkendicke.bin --clobber; fi
           gh release upload wolken wolken.json --clobber
 
       # GitHub schaltet geplante Läufe nach 60 Tagen ohne Änderung am Repo ab
