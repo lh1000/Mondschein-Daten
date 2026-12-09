@@ -1,0 +1,72 @@
+# Lichtkarte aus NASA Black Marble (VNP46A4) aufbereiten und als Release „licht“ veröffentlichen
+# (Mondschein, Meilenstein 83). Nur auf Knopfdruck, etwa einmal im Jahr (Jahreskomposit).
+# Kacheln: aus dem Release „quellen“ (VNP46A4*.h5) oder per Download mit dem Secret LAADS_TOKEN (nachtlicht/README.md).
+name: Lichtkarte
+
+on:
+  workflow_dispatch:
+    inputs:
+      jahr:
+        description: "Jahr des Komposits (fehlt es, die zwei Jahre davor)"
+        default: "2024"
+      veroeffentlichen:
+        description: "Als Release „licht“ veröffentlichen (sonst nur als Artefakt)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: licht
+  cancel-in-progress: false
+
+jobs:
+  licht:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+      LAADS_TOKEN: ${{ secrets.LAADS_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Abhängigkeiten
+        run: pip install -r nachtlicht/requirements.txt
+
+      - name: Kacheln aus „quellen“ (falls vorhanden)
+        run: |
+          mkdir -p vnp46a4
+          gh release download quellen --dir vnp46a4 --pattern 'VNP46A4*.h5' || echo "keine Kacheln in „quellen“ – Download mit LAADS_TOKEN"
+          ls -la vnp46a4
+
+      - name: Lichtkarte erzeugen
+        run: |
+          python nachtlicht/lichtkarte.py --ziel mondschein-licht.bin --json licht.json --jahr "${{ inputs.jahr }}" \
+            --zwischenspeicher vnp46a4 --kacheln $(ls vnp46a4/*.h5 2>/dev/null)
+          cat licht.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mondschein-licht
+          path: |
+            mondschein-licht.bin
+            licht.json
+          retention-days: 14
+
+      - name: Veröffentlichen
+        if: ${{ inputs.veroeffentlichen }}
+        run: |
+          if ! gh release view licht > /dev/null 2>&1; then
+            gh release create licht --title "Lichtkarte (NASA Black Marble)" --prerelease --latest=false \
+              --notes "Nachtlichter VNP46A4, gemittelt auf 45″. NASA Black Marble, Román et al. (2018), doi:10.5067/VIIRS/VNP46A4.002."
+          fi
+          # Erst die Datei, dann die Beschreibung: licht.json zeigt nie auf eine fehlende Datei
+          gh release upload licht mondschein-licht.bin --clobber
+          gh release upload licht licht.json --clobber

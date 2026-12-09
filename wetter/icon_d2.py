@@ -40,6 +40,22 @@ Optionale Zusatzdatei „MSDICKE1“ (--dicke, Meilenstein 78, docs/mathe.md 26.
     Blöcke zlib: u8 [Zeile][Spalte][Feld], Felder CLCH, CLCM, CLCL (Bedeckung in %, 5-%-Stufen) und TQI
              (Eiswasserpfad) als q = round(10 · sqrt(g/m²)), höchstens 254; 255 = fehlt.
 Die App liest sie nur, wenn sie da ist (core: Wolkendicke); sonst rechnet sie wie bisher.
+
+Optionale Zusatzdatei „MSBODEN1“ (--boden, Meilenstein 83, docs/mathe.md 31.1): Bodenwetter, nur die feinen Kacheln
+(Schritt 1, 0,02°), 2D-Felder je Stunde:
+    8 B   Kennung b"MSBODEN1"
+    i64   Start des Modelllaufs, i32 Stunden H, i32 Felder F (= 5), i32 Ebenen E
+    je Ebene 5 × i32 wie oben
+    Inhaltsverzeichnis: E + H × E Blöcke (i64 Versatz, i32 Länge): zuerst je Ebene die Modellhöhe, dann je Stunde
+             je Ebene die Felder
+    Höhenblock zlib: i16 [Zeile][Spalte] Geländehöhe des Modells in m (HHL der untersten Halbfläche), −32768 = fehlt
+    Stundenblock zlib: u8 [Feld][Zeile][Spalte] (Feld für Feld, packt glatte Felder besser), 255 = fehlt:
+             T_2M        q = round(2 · (T/°C + 50))     (−50 … +77 °C, 0,5 K)
+             RELHUM_2M   q = round(RH/%)                 (fehlt RELHUM_2M, aus TD_2M nach Magnus)
+             U_10M       q = round(4 · u/(m/s)) + 127    (±31,75 m/s, 0,25 m/s)
+             V_10M       wie U_10M
+             VMAX_10M    q = round(2 · v/(m/s))          (Böen bis 127 m/s, 0,5 m/s)
+Geht beim Bodenwetter etwas schief, bleiben Wolkendatei und Dicke unberührt.
 """
 
 from __future__ import annotations
@@ -77,6 +93,11 @@ KENNUNG = b"MSWOLKE1"
 KENNUNG_DICKE = b"MSDICKE1"
 # Felder der Zusatzdatei (Reihenfolge im Block)
 DICKE_FELDER = ("CLCH", "CLCM", "CLCL", "TQI")
+KENNUNG_BODEN = b"MSBODEN1"
+# Felder der Zusatzdatei Bodenwetter (Reihenfolge im Block) und ihre Höhe über Grund (für das URL-Schema v1)
+BODEN_FELDER = ("T_2M", "RELHUM_2M", "U_10M", "V_10M", "VMAX_10M")
+BODEN_HOEHE = {"T_2M": 2, "RELHUM_2M": 2, "TD_2M": 2, "U_10M": 10, "V_10M": 10, "VMAX_10M": 10}
+HOEHE_FEHLT = -32768
 
 # Globales 0,02°-Gitter, wie Wettergitter in core/ (Index = round(Grad / 0,02))
 WEITE = 0.02
@@ -310,6 +331,55 @@ def dicke_schreiben(ziel: Path, lauf_zeit: dt.datetime, ebenen: list["Ebene"], b
     return ziel.stat().st_size
 
 
+def magnus_feuchte(t_k: np.ndarray, td_k: np.ndarray) -> np.ndarray:
+    """Relative Feuchte in % aus Temperatur und Taupunkt (K), Magnus über Wasser (a = 17,62, b = 243,12 °C)."""
+    t, td = t_k - 273.15, td_k - 273.15
+    return 100 * np.exp(17.62 * td / (243.12 + td) - 17.62 * t / (243.12 + t))
+
+
+def boden_kodieren(t_k: np.ndarray, rh: np.ndarray, u: np.ndarray, v: np.ndarray, vmax: np.ndarray) -> np.ndarray:
+    """Felder einer Ebene (NaN = fehlt; T in K, RH in %, Wind in m/s) → u8 [Feld][Zeile][Spalte]."""
+    def code(w, q):
+        return np.where(np.isnan(w), FEHLT, np.clip(np.round(q), 0, 254))
+    with np.errstate(invalid="ignore"):
+        felder = [
+            code(t_k, 2 * (t_k - 273.15 + 50)),
+            code(rh, np.clip(rh, 0, 100)),
+            code(u, 4 * u + 127),
+            code(v, 4 * v + 127),
+            code(vmax, 2 * np.clip(vmax, 0, None)),
+        ]
+    return np.stack(felder, axis=0).astype(np.uint8)
+
+
+def boden_hoehe_kodieren(h: np.ndarray) -> bytes:
+    """Geländehöhe des Modells (m, NaN = fehlt) → i16 little endian [Zeile][Spalte]."""
+    return np.where(np.isnan(h), HOEHE_FEHLT, np.clip(np.round(h), -1000, 9000)).astype("<i2").tobytes()
+
+
+def boden_schreiben(ziel: Path, lauf_zeit: dt.datetime, ebenen: list["Ebene"], hoehen: list[bytes],
+                    bloecke: list[bytes], stunden: int) -> int:
+    """Schreibt die Zusatzdatei MSBODEN1 (Höhenblöcke je Ebene, dann Blöcke je Stunde und Ebene); gibt die Größe zurück."""
+    kopf = io.BytesIO()
+    kopf.write(KENNUNG_BODEN)
+    kopf.write(struct.pack("<qiii", int(lauf_zeit.timestamp()), stunden, len(BODEN_FELDER), len(ebenen)))
+    for e in ebenen:
+        kopf.write(struct.pack("<iiiii", e.i0, e.j0, e.zeilen, e.spalten, e.schritt))
+    alle = hoehen + bloecke
+    versatz = kopf.tell() + len(alle) * 12
+    for b in alle:
+        kopf.write(struct.pack("<qi", versatz, len(b)))
+        versatz += len(b)
+    ziel.parent.mkdir(parents=True, exist_ok=True)
+    teil = ziel.with_suffix(".part")
+    with open(teil, "wb") as f:
+        f.write(kopf.getvalue())
+        for b in alle:
+            f.write(b)
+    teil.replace(ziel)
+    return ziel.stat().st_size
+
+
 def kacheln() -> list["Ebene"]:
     """Feine Kacheln um jedes Gesamtgebiet, dann grobe Kacheln bis 200 km, soweit nicht ganz fein."""
     gesamt = json.loads(GEBIETE.read_text(encoding="utf-8"))["gesamt"]
@@ -331,6 +401,59 @@ def kacheln() -> list["Ebene"]:
             + [Ebene((b, b + 2 - 2 * WEITE, l, l + 2 - 2 * WEITE), 2) for b, l in grob])
 
 
+def boden_aufbereiten(ziel: Path, lauf_zeit: dt.datetime, ebenen: list["Ebene"], stunden: list[int], hhl: dict,
+                      ausschnitt, boden_feld, pool) -> dict:
+    """Schreibt MSBODEN1 für die feinen Kacheln; gibt den Eintrag für wolken.json zurück.
+
+    Ein einzelnes fehlendes Feld (z. B. VMAX_10M zur Stunde 0) wird als „fehlt“ gespeichert; fehlt RELHUM_2M,
+    kommt die Feuchte aus TD_2M. Fehlt T_2M in mehr als der Hälfte der Stunden, bricht die Zusatzdatei ab.
+    """
+    fein = [(n, e) for n, e in enumerate(ebenen) if e.schritt == 1]
+    if not fein:
+        raise ValueError("keine feinen Kacheln")
+    hoehen = [zlib.compress(boden_hoehe_kodieren(ausschnitt(hhl[66], n, e, True)), 9) for n, e in fein]
+    ohne_t = 0
+    fehlend: dict[str, int] = {}
+
+    geschafft: set[str] = set()
+
+    def holen(param: str, t: int):
+        # Ein Feld, das dreimal und nie zuvor fehlte, gibt es auf dem Server nicht: nicht weiter warten
+        if param not in geschafft and fehlend.get(param, 0) >= 3:
+            fehlend[param] += 1
+            return None
+        try:
+            w = boden_feld(param, t)
+            geschafft.add(param)
+            return w
+        except Exception:  # noqa: BLE001
+            fehlend[param] = fehlend.get(param, 0) + 1
+            return None
+
+    bloecke = []
+    for t in stunden:
+        felder = dict(zip(BODEN_FELDER, pool.map(lambda q: holen(q, t), BODEN_FELDER)))
+        if felder["RELHUM_2M"] is None and felder["T_2M"] is not None:
+            felder["TD_2M"] = holen("TD_2M", t)
+        if felder["T_2M"] is None:
+            ohne_t += 1
+            if ohne_t > len(stunden) // 2:
+                raise ValueError(f"T_2M fehlt in {ohne_t} Stunden")
+        for n, e in fein:
+            def teil(q):
+                f = felder.get(q)
+                return np.full((e.zeilen, e.spalten), np.nan) if f is None else ausschnitt(f, n, e, True)
+            rh = teil("RELHUM_2M")
+            if felder["RELHUM_2M"] is None and felder.get("TD_2M") is not None:
+                rh = magnus_feuchte(teil("T_2M"), teil("TD_2M"))
+            bloecke.append(zlib.compress(boden_kodieren(teil("T_2M"), rh, teil("U_10M"), teil("V_10M"), teil("VMAX_10M")).tobytes(), 9))
+    groesse = boden_schreiben(ziel, lauf_zeit, [e for _, e in fein], hoehen, bloecke, len(stunden))
+    if fehlend:
+        print(f"Bodenwetter: fehlende Felder (Stunden) {fehlend}", flush=True)
+    print(f"{ziel}: {groesse / 1e6:.2f} MB, {len(fein)} Kacheln", flush=True)
+    return {"datei": ziel.name, "groesse": groesse, "sha256": hashlib.sha256(ziel.read_bytes()).hexdigest()}
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--ziel", type=Path)
@@ -341,6 +464,7 @@ def main() -> None:
     p.add_argument("--parallel", type=int, default=16)
     p.add_argument("--quelle", choices=("v1", "alt"), default="v1", help="URL-Schema des DWD (alt endet nach dem 30.11.2026)")
     p.add_argument("--dicke", type=Path, help="zusätzlich die Datei MSDICKE1 (CLCH, CLCM, CLCL, TQI) schreiben")
+    p.add_argument("--boden", type=Path, help="zusätzlich die Datei MSBODEN1 (T_2M, RELHUM_2M, U/V_10M, VMAX_10M) schreiben")
     a = p.parse_args()
 
     beginn = time.time()
@@ -382,6 +506,28 @@ def main() -> None:
             p2 = param.lower()
             return grib_feld(laden(f"{QUELLE}/{lauf[8:10]}/{p2}/icon-d2_germany_regular-lat-lon_single-level_"
                                    f"{lauf}_{t:03d}_2d_{p2}.grib2.bz2"))
+
+    # Bodenwetter (Meilenstein 83): 2D-Felder in fester Höhe über Grund. Im Schema v1 ist der Pfad nicht gegen den
+    # Server geprüft; versucht wird ohne Ebene (wie CLAT, CLON, CLCH) und mit „Höhe über Grund“ (lvt1 103).
+    boden_weg: dict[str, int] = {}
+
+    def boden_feld(param: str, t: int):
+        if not v1:
+            return feld2d(param, t)
+        wege = [None, f"/lvt1/103/lv1/{BODEN_HOEHE[param]}"]
+        if param in boden_weg:
+            wege.insert(0, wege.pop(boden_weg[param]))
+        fehler = None
+        for ebene in wege:
+            url = (v1_url(param, lauf, t, None) if ebene is None
+                   else f"{QUELLE_V1}/{param}{ebene}/r/{v1_lauf(lauf)}/s/PT{t:03d}H00M.grib2")
+            try:
+                w = grib_werte(laden(url, warten_404=1))
+                boden_weg.setdefault(param, 0 if ebene is None else 1)
+                return w
+            except Exception as f:  # noqa: BLE001
+                fehler = f
+        raise fehler
 
     # Höhen der 66 Halbflächen (feste Modellgeometrie); Flächenmitte = Mittel zweier Halbflächen
     hhl = dict(zip(range(1, 67), pool.map(lambda k: feld("HHL", 0, k), range(1, 67))))
@@ -453,6 +599,14 @@ def main() -> None:
         except Exception as fehler:  # noqa: BLE001
             print(f"Zusatzdatei Dicke übersprungen: {fehler}", flush=True)
 
+    # Zusatzdatei Bodenwetter (Meilenstein 83): eigener try-Block, Fehler lassen Wolken und Dicke unberührt
+    boden = None
+    if a.boden:
+        try:
+            boden = boden_aufbereiten(a.boden, lauf_zeit, ebenen, stunden, hhl, ausschnitt, boden_feld, pool)
+        except Exception as fehler:  # noqa: BLE001
+            print(f"Zusatzdatei Bodenwetter übersprungen: {fehler}", flush=True)
+
     if a.json:
         beschreibung = {
             "lauf": lauf,
@@ -464,6 +618,8 @@ def main() -> None:
         }
         if dicke:
             beschreibung["dicke"] = dicke
+        if boden:
+            beschreibung["boden"] = boden
         a.json.write_text(json.dumps(beschreibung, indent=2), encoding="utf-8")
     je_stunde = sum(len(b) for b in wolkenbloecke) / len(stunden)
     print(f"{a.ziel}: {groesse / 1e6:.1f} MB, je Stunde {je_stunde / 1e3:.0f} kB, Höhen "

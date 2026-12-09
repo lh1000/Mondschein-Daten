@@ -6,7 +6,10 @@ und legt das Ergebnis im Release **`wolken`** ab:
 
 - `mondschein-wolken.bin` – 3D-Wolkenanteil für das Gebiet der App, 49 Vorhersagestunden (Format im Kopf
   von `icon_d2.py`), ca. 12–13 MB
-- `wolken.json` – Lauf, Größe und SHA-256 der Datei
+- `mondschein-wolkendicke.bin` – optional (Meilenstein 78): CLCH, CLCM, CLCL, TQI je Stunde
+- `mondschein-boden.bin` – optional (Meilenstein 83): Bodenwetter T_2M, RELHUM_2M, U/V_10M, VMAX_10M und
+  Modellhöhe, nur feine Kacheln; fehlt sie (Fehler beim DWD), bleibt alles andere wie bisher
+- `wolken.json` – Lauf, Größe und SHA-256 der Datei, dazu die Einträge „dicke“ und „boden“, wenn vorhanden
 
 Feste Adressen (die App lädt dort):
 
