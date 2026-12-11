@@ -92,6 +92,8 @@ jobs:
         with:
           repository: lh1000/Mondschein
           ref: ${{ env.APP_REF }}
+          # Das App-Repo ist privat: Lese-Token (fine-grained, nur Contents: read auf lh1000/Mondschein), vom Nutzer gesetzt
+          token: ${{ secrets.APP_REPO_TOKEN }}
           path: app
 
       - uses: actions/setup-java@v4
