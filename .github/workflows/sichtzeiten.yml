@@ -1,0 +1,182 @@
+# Sichtzeiten je Gebiet und Tag (Meilenstein 102, docs/mathe.md Abschnitt 34 im App-Repo).
+# Läuft nach jedem Lauf von „Wolken“; rechnet nur Tage (heute … heute + 6, UTC), die im Release „sichtzeiten“
+# noch fehlen – im Normalbetrieb also täglich nur den neuen 7. Tag. Das Werkzeug ist tools/sichtzeiten im App-Repo
+# und nutzt den Kern (Modul core) der App, damit Datei und Handy dasselbe rechnen.
+name: Sichtzeiten
+
+on:
+  workflow_run:
+    workflows: ["Wolken aufbereiten"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tage:
+        description: "Tage ab heute (UTC), z. B. „6“ oder „0 1 2 3 4 5 6“; leer = alle fehlenden von 0 bis 6"
+        required: false
+        default: ""
+      gebiete:
+        description: "Gebiete, z. B. „N47E011 N47E012“; leer = alle Höhenkacheln aus daten.json"
+        required: false
+        default: ""
+      weite:
+        description: "Punktabstand in Metern"
+        required: false
+        default: "100"
+      app_ref:
+        description: "Zweig oder Commit des App-Repos (Werkzeug)"
+        required: false
+        default: "main"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sichtzeiten
+  cancel-in-progress: false
+
+env:
+  WEITE: ${{ github.event.inputs.weite || '100' }}
+  APP_REF: ${{ github.event.inputs.app_ref || 'main' }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      auftraege: ${{ steps.plan.outputs.auftraege }}
+      anzahl: ${{ steps.plan.outputs.anzahl }}
+    steps:
+      - name: Fehlende Gebiete und Tage bestimmen
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAGE: ${{ github.event.inputs.tage }}
+          GEBIETE: ${{ github.event.inputs.gebiete }}
+        run: |
+          curl -fsSL -o daten.json https://github.com/${{ github.repository }}/releases/latest/download/daten.json
+          gh api "repos/${{ github.repository }}/releases/tags/sichtzeiten" --jq '.assets[].name' > vorhanden.txt 2>/dev/null || true
+          python3 - <<'EOF'
+          import datetime, json, os, re
+          daten = json.load(open("daten.json"))
+          kacheln = sorted({m.group(1) for f in daten["dateien"] if (m := re.fullmatch(r"mondschein-hoehen-([NS]\d{2}[EW]\d{3})\.bin", f["name"]))})
+          gebiete = os.environ.get("GEBIETE", "").split() or kacheln
+          heute = datetime.datetime.now(datetime.timezone.utc).date()
+          tage = [int(t) for t in os.environ.get("TAGE", "").split()] or list(range(7))
+          erzwingen = bool(os.environ.get("TAGE", "").split())
+          vorhanden = set(open("vorhanden.txt").read().split())
+          auftraege = []
+          for g in gebiete:
+              fehlend = [str(heute + datetime.timedelta(days=t)) for t in tage
+                         if erzwingen or f"mondschein-sicht-{g}-{heute + datetime.timedelta(days=t)}.bin" not in vorhanden]
+              # je Auftrag höchstens ein Tag (bei 100 m ca. 1 h je Gebiet und Tag, Grenze eines Jobs 6 h)
+              auftraege += [{"gebiet": g, "tag": t} for t in fehlend]
+          # GitHub erlaubt höchstens 256 Aufträge je Matrix
+          auftraege = auftraege[:256]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as o:
+              o.write(f"auftraege={json.dumps({'include': auftraege})}\n")
+              o.write(f"anzahl={len(auftraege)}\n")
+          print(len(auftraege), "Aufträge:", auftraege)
+          EOF
+
+  rechnen:
+    needs: plan
+    if: needs.plan.outputs.anzahl != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.plan.outputs.auftraege) }}
+    steps:
+      - name: App-Repo (Werkzeug und Kern)
+        uses: actions/checkout@v4
+        with:
+          repository: lh1000/Mondschein
+          ref: ${{ env.APP_REF }}
+          path: app
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Höhendateien im Umkreis laden
+        run: |
+          curl -fsSL -o daten.json https://github.com/${{ github.repository }}/releases/latest/download/daten.json
+          python3 - <<'EOF' > urls.txt
+          import json, re
+          b0, l0 = re.fullmatch(r"N(\d{2})E(\d{3})", "${{ matrix.gebiet }}").groups()
+          b0, l0 = int(b0), int(l0)
+          for f in json.load(open("daten.json"))["dateien"]:
+              n = f["name"]
+              if not (n.startswith("mondschein-hoehen") and n.endswith(".bin")):
+                  continue
+              m = re.fullmatch(r"mondschein-hoehen-N(\d{2})E(\d{3})\.bin", n)
+              # Kacheln bis 2° Breite / 3° Länge (200 km Horizont) und die Dateien ohne Kachelnamen (Kern, Puffer)
+              if m is None or (abs(int(m.group(1)) - b0) <= 2 and abs(int(m.group(2)) - l0) <= 3):
+                  print(f["url"])
+          EOF
+          mkdir -p hoehen
+          (cd hoehen && xargs -n 1 -P 4 curl -fsSLO --retry 3 < ../urls.txt)
+          ls -la hoehen
+
+      - name: Werkzeug bauen
+        working-directory: app
+        run: ./gradlew -q :sichtzeiten:installDist
+
+      - name: Sichtzeiten rechnen
+        run: |
+          mkdir -p aus
+          app/tools/sichtzeiten/build/install/sichtzeiten/bin/sichtzeiten \
+            --hoehen hoehen --gebiet ${{ matrix.gebiet }} --tag ${{ matrix.tag }} --weite "$WEITE" --aus aus --pruefen 20 2>&1 \
+            | tr '\r' '\n' | grep -v ' %$'
+          ls -la aus
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sicht-${{ matrix.gebiet }}-${{ matrix.tag }}
+          path: aus/*.bin
+          retention-days: 2
+
+  veroeffentlichen:
+    needs: [plan, rechnen]
+    if: always() && needs.plan.outputs.anzahl != '0'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sicht-*
+          path: neu
+          merge-multiple: true
+
+      - name: Release „sichtzeiten“ und sichtzeiten.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! gh release view sichtzeiten > /dev/null 2>&1; then
+            gh release create sichtzeiten --title "Sichtzeiten (7 Tage)" --prerelease --latest=false \
+              --notes "Sichtzeiten je Gebiet und Tag für Sonne und Mond (Meilenstein 102, mathe.md 34 im App-Repo)."
+          fi
+          ls neu/*.bin > /dev/null 2>&1 && gh release upload sichtzeiten neu/*.bin --clobber
+          # Tage vor gestern entfernen (die App nutzt sie nicht mehr)
+          gestern=$(date -u -d yesterday +%F)
+          gh api "repos/$GH_REPO/releases/tags/sichtzeiten" --jq '.assets[].name' | while read -r n; do
+            tag=$(echo "$n" | sed -n 's/^mondschein-sicht-[NS][0-9]*[EW][0-9]*-\([0-9-]*\)\.bin$/\1/p')
+            if [ -n "$tag" ] && [[ "$tag" < "$gestern" ]]; then gh release delete-asset sichtzeiten "$n" -y; fi
+          done
+          gh api "repos/$GH_REPO/releases/tags/sichtzeiten" > release.json
+          python3 - <<'EOF'
+          import json, re
+          rel = json.load(open("release.json"))
+          dateien = []
+          for a in rel["assets"]:
+              m = re.fullmatch(r"mondschein-sicht-([NS]\d{2}[EW]\d{3})-(\d{4}-\d{2}-\d{2})\.bin", a["name"])
+              if not m or not (a.get("digest") or "").startswith("sha256:"):
+                  continue
+              dateien.append({"datei": a["name"], "gebiet": m.group(1), "tag": m.group(2),
+                              "groesse": a["size"], "sha256": a["digest"][7:]})
+          dateien.sort(key=lambda d: (d["tag"], d["gebiet"]))
+          json.dump({"version": 1, "weite": float("${{ env.WEITE }}"), "dateien": dateien}, open("sichtzeiten.json", "w"), indent=1)
+          print(len(dateien), "Dateien")
+          EOF
+          gh release upload sichtzeiten sichtzeiten.json --clobber
