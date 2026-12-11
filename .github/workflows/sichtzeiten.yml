@@ -123,7 +123,8 @@ jobs:
 
       - name: Werkzeug bauen
         working-directory: app
-        run: ./gradlew -q :sichtzeiten:installDist
+        # bis zu 3 Versuche: einzelne Downloads aus dem Gradle-Plugin-Portal scheitern gelegentlich
+        run: for i in 1 2 3; do ./gradlew -q :sichtzeiten:installDist && exit 0; sleep 30; done; exit 1
 
       - name: Sichtzeiten rechnen
         run: |
