@@ -1,10 +1,14 @@
 # Sichtzeiten je Gebiet und Tag (Meilenstein 102, docs/mathe.md Abschnitt 34 im App-Repo).
-# Läuft nach jedem Lauf von „Wolken“; rechnet nur Tage (heute … heute + 6, UTC), die im Release „sichtzeiten“
+# Läuft alle 3 h nach Zeitplan (und nach geplanten Wolken-Läufen); rechnet nur Tage (heute … heute + 6, UTC), die im Release „sichtzeiten“
 # noch fehlen – im Normalbetrieb also täglich nur den neuen 7. Tag. Das Werkzeug ist tools/sichtzeiten im App-Repo
 # und nutzt den Kern (Modul core) der App, damit Datei und Handy dasselbe rechnen.
 name: Sichtzeiten
 
 on:
+  # Die Wolken-Läufe starten sich per workflow_dispatch selbst neu; solche Läufe lösen workflow_run nicht aus.
+  # Deshalb ein eigener Zeitplan. Ist nichts zu tun, endet der Lauf nach dem kurzen Plan-Job.
+  schedule:
+    - cron: "17 */3 * * *"
   workflow_run:
     workflows: ["Wolken aufbereiten"]
     types: [completed]
@@ -77,15 +81,10 @@ jobs:
           print(len(auftraege), "Aufträge:", auftraege)
           EOF
 
-  rechnen:
+  werkzeug:
     needs: plan
     if: needs.plan.outputs.anzahl != '0'
     runs-on: ubuntu-latest
-    timeout-minutes: 350
-    strategy:
-      fail-fast: false
-      max-parallel: 20
-      matrix: ${{ fromJson(needs.plan.outputs.auftraege) }}
     steps:
       - name: App-Repo (Werkzeug und Kern)
         uses: actions/checkout@v4
@@ -95,6 +94,38 @@ jobs:
           # Das App-Repo ist privat: Lese-Token (fine-grained, nur Contents: read auf lh1000/Mondschein), vom Nutzer gesetzt
           token: ${{ secrets.APP_REPO_TOKEN }}
           path: app
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Werkzeug bauen
+        working-directory: app
+        # einmal je Lauf statt in jedem Rechen-Job; bis zu 3 Versuche (Plugin-Downloads scheitern gelegentlich)
+        run: |
+          for i in 1 2 3; do ./gradlew -q :sichtzeiten:installDist && break; [ $i = 3 ] && exit 1; sleep 60; done
+          tar -C tools/sichtzeiten/build/install -czf ../werkzeug.tgz sichtzeiten
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: werkzeug
+          path: werkzeug.tgz
+          retention-days: 2
+
+  rechnen:
+    needs: [plan, werkzeug]
+    if: needs.plan.outputs.anzahl != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.plan.outputs.auftraege) }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: werkzeug
 
       - uses: actions/setup-java@v4
         with:
@@ -121,15 +152,13 @@ jobs:
           (cd hoehen && xargs -n 1 -P 4 curl -fsSLO --retry 3 < ../urls.txt)
           ls -la hoehen
 
-      - name: Werkzeug bauen
-        working-directory: app
-        # bis zu 3 Versuche: einzelne Downloads aus dem Gradle-Plugin-Portal scheitern gelegentlich
-        run: for i in 1 2 3; do ./gradlew -q :sichtzeiten:installDist && exit 0; sleep 30; done; exit 1
+      - name: Werkzeug auspacken
+        run: tar -xzf werkzeug.tgz
 
       - name: Sichtzeiten rechnen
         run: |
           mkdir -p aus
-          app/tools/sichtzeiten/build/install/sichtzeiten/bin/sichtzeiten \
+          sichtzeiten/bin/sichtzeiten \
             --hoehen hoehen --gebiet ${{ matrix.gebiet }} --tag ${{ matrix.tag }} --weite "$WEITE" --aus aus --pruefen 20 2>&1 \
             | tr '\r' '\n' | grep -v ' %$'
           ls -la aus
