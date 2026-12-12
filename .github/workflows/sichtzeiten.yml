@@ -6,7 +6,7 @@ name: Sichtzeiten
 
 on:
   # Die Wolken-Läufe starten sich per workflow_dispatch selbst neu; solche Läufe lösen workflow_run nicht aus.
-  # Deshalb ein eigener Zeitplan. Ist nichts zu tun, endet der Lauf nach dem kurzen Plan-Job.
+  # Deshalb ein eigener Zeitplan. Ohne Rechenaufträge prüfen wir nur noch die Dateiliste.
   schedule:
     - cron: "17 */3 * * *"
   workflow_run:
@@ -171,10 +171,11 @@ jobs:
 
   veroeffentlichen:
     needs: [plan, rechnen]
-    if: always() && needs.plan.outputs.anzahl != '0'
+    if: always() && !cancelled() && needs.plan.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
+        if: needs.plan.outputs.anzahl != '0'
         with:
           pattern: sicht-*
           path: neu
@@ -189,7 +190,9 @@ jobs:
             gh release create sichtzeiten --title "Sichtzeiten (7 Tage)" --prerelease --latest=false \
               --notes "Sichtzeiten je Gebiet und Tag für Sonne und Mond (Meilenstein 102, mathe.md 34 im App-Repo)."
           fi
-          ls neu/*.bin > /dev/null 2>&1 && gh release upload sichtzeiten neu/*.bin --clobber
+          if compgen -G 'neu/*.bin' > /dev/null; then
+            gh release upload sichtzeiten neu/*.bin --clobber
+          fi
           # Tage vor gestern entfernen (die App nutzt sie nicht mehr)
           gestern=$(date -u -d yesterday +%F)
           gh api "repos/$GH_REPO/releases/tags/sichtzeiten" --jq '.assets[].name' | while read -r n; do
@@ -198,7 +201,7 @@ jobs:
           done
           gh api "repos/$GH_REPO/releases/tags/sichtzeiten" > release.json
           python3 - <<'EOF'
-          import json, re
+          import hashlib, json, os, re
           rel = json.load(open("release.json"))
           dateien = []
           for a in rel["assets"]:
@@ -208,7 +211,15 @@ jobs:
               dateien.append({"datei": a["name"], "gebiet": m.group(1), "tag": m.group(2),
                               "groesse": a["size"], "sha256": a["digest"][7:]})
           dateien.sort(key=lambda d: (d["tag"], d["gebiet"]))
-          json.dump({"version": 1, "weite": float("${{ env.WEITE }}"), "dateien": dateien}, open("sichtzeiten.json", "w"), indent=1)
+          # Selbst nach einem abgebrochenen Upload die Liste ohne erneuten Werkzeugbau reparieren.
+          # Bei unverändertem Inhalt bleibt das veröffentlichte Verzeichnis unangetastet.
+          inhalt = json.dumps({"version": 1, "weite": float(os.environ["WEITE"]), "dateien": dateien}, indent=1).encode()
+          digest = "sha256:" + hashlib.sha256(inhalt).hexdigest()
+          if not any(a["name"] == "sichtzeiten.json" and a.get("digest") == digest for a in rel["assets"]):
+              with open("sichtzeiten.json", "wb") as f:
+                  f.write(inhalt)
           print(len(dateien), "Dateien")
           EOF
-          gh release upload sichtzeiten sichtzeiten.json --clobber
+          if [ -f sichtzeiten.json ]; then
+            gh release upload sichtzeiten sichtzeiten.json --clobber
+          fi
