@@ -122,3 +122,9 @@ jobs:
 
       - name: Nächsten Lauf starten
         run: gh api -X POST "repos/${{ github.repository }}/actions/workflows/wolken.yml/dispatches" -f ref="${{ github.ref_name }}"
+
+      # Der Zeitplan von „Sichtzeiten“ kommt bei GitHub oft stundenlang verspätet; so prüft er spätestens alle 3 h
+      # die fehlenden Tage (ohne Aufträge endet er nach dem kurzen Plan-Job).
+      - name: Sichtzeiten anstoßen
+        continue-on-error: true
+        run: gh api -X POST "repos/${{ github.repository }}/actions/workflows/sichtzeiten.yml/dispatches" -f ref="${{ github.ref_name }}"
