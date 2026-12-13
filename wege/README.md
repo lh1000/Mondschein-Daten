@@ -28,9 +28,8 @@ Stufe 3, Meilenstein 15). Die App liest es mit `core/.../wege/Wegenetz.kt`; die 
   (`man_made=cross`) im Umkreis von 80 m (wie in der Wander-Ebene); Merkmal im Byte 17 des Orts.
 - **Seen** (Meilenstein 81, Spiegelung im Bergsee, docs/mathe.md 29.1): Flächen `natural=water` (geschlossene Wege und
   Multipolygone) ohne Flüsse, Kanäle, Gräben und Becken (`water=river, stream, canal, ditch, drain, wastewater, lock,
-  moat, stream_pool, fountain, basin, reflecting_pool, swimming_pool`), ab 2000 m², je äußerer Ring ein See (Inseln
-  fehlen), Ufer mit 2 m Toleranz vereinfacht. Wasserspiegel = Median des Höhenmodells an bis zu 400 Gitterpunkten im
-  See, sonst OSM `ele`. Testausschnitt: `test-seen.osm` → `core/src/test/resources/wege-seen.bin`
+  moat, stream_pool, fountain, basin, reflecting_pool, swimming_pool`), ab 2000 m², je äußerer Ring ein See, Ufer mit 2 m Toleranz vereinfacht. Wasserspiegel = Median des Höhenmodells an bis zu 400 Gitterpunkten im
+  See außerhalb der Inseln, sonst OSM `ele`. Testausschnitt: `test-seen.osm` → `core/src/test/resources/wege-seen.bin`
   (`--gebiet 47.65,47.68,11.87,11.90 --stand 2026-12-09`).
 - **Zufahrt zu Parkplätzen** (Meilenstein 19a): Aus allen Straßen bis 0,3° um das Gebiet entsteht das
   Netz für private Autos. Gesperrt sind `motorcar`/`motor_vehicle`/`vehicle`/`access` (in dieser
@@ -73,3 +72,6 @@ Die Testdatei in core (Ausschnitt Bayrischzell/Wendelstein) mit `--gebiet 47.665
 | Seen, L × 16 Byte (seit Meilenstein 81) | Name (int32, Byte-Index in die Namen; ohne OSM-Namen „See“), Wasserspiegel (int32, Dezimeter), erster Uferpunkt, Anzahl Uferpunkte (int32); danach alle Uferpunkte als Breite, Länge (int32, Mikrograd), je See der äußere Ring ohne Wiederholung des ersten Punkts. Ältere Leser überspringen den Abschnitt; ältere Dateien haben L = 0. |
 
 Wegart (uint8): Pfad, Fußweg, Fahrweg (`track`), Stufen, Reitweg, Klettersteig, Fußgängerzone, Straße.
+
+
+Seit A54 ergänzen die zuvor freien Kopfwerte ab Byte 52 die Anzahl und den Start des Inselabschnitts. Jede Insel belegt drei int32-Werte (Seeindex, erster Inselpunkt, Punktanzahl). Nach der Tabelle folgen die Inselpunkte im selben Format wie Uferpunkte. Die bisherigen Abschnitte behalten ihre Anordnung und ältere Leser können den Zusatz ignorieren.

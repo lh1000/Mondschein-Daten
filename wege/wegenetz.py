@@ -245,7 +245,7 @@ class Sammler(osmium.SimpleHandler):
         # Eigene Kreuz-Knoten (Breite, Länge), später dem nächsten Gipfel zugeordnet
         self.kreuze: list[tuple[float, float]] = []
         # Seen (Meilenstein 81): (Quelle, ID, Ring) → Name, OSM-Höhe, Umriss (Breite, Länge)
-        self.seen: dict[tuple[str, int, int], tuple[str, float | None, np.ndarray]] = {}
+        self.seen: dict[tuple[str, int, int], tuple[str, float | None, np.ndarray, list[np.ndarray]]] = {}
 
     def innen(self, b: float, l: float) -> bool:
         return self.g.sued <= b <= self.g.nord and self.g.west <= l <= self.g.ost
@@ -274,7 +274,9 @@ class Sammler(osmium.SimpleHandler):
                 if flaeche(punkte) < SEE_MIN:
                     continue
                 quelle = "w" if a.from_way() else "r"
-                self.seen[(quelle, a.orig_id(), nr)] = (a.tags.get("name", ""), ele(a.tags), punkte)
+                inseln = [np.array([(n.lat, n.lon) for n in innen], dtype=np.float64)
+                          for innen in a.inner_rings(ring)]
+                self.seen[(quelle, a.orig_id(), nr)] = (a.tags.get("name", ""), ele(a.tags), punkte, inseln)
         except osmium.InvalidLocationError:
             return
 
@@ -357,7 +359,7 @@ def im_ring(punkte: np.ndarray, b: np.ndarray, l: np.ndarray) -> np.ndarray:
     return innen
 
 
-def seespiegel(punkte: np.ndarray, hoehen: "Hoehen", osm: float | None) -> float | None:
+def seespiegel(punkte: np.ndarray, hoehen: "Hoehen", osm: float | None, inseln: list[np.ndarray]) -> float | None:
     """Wasserspiegel (m): Median des Höhenmodells an bis zu SEE_PROBEN Gitterpunkten im See, sonst OSM `ele`."""
     b0, b1 = punkte[:, 0].min(), punkte[:, 0].max()
     l0, l1 = punkte[:, 1].min(), punkte[:, 1].max()
@@ -365,6 +367,8 @@ def seespiegel(punkte: np.ndarray, hoehen: "Hoehen", osm: float | None) -> float
     gb, gl = np.meshgrid(np.linspace(b0, b1, n + 2)[1:-1], np.linspace(l0, l1, n + 2)[1:-1])
     gb, gl = gb.ravel(), gl.ravel()
     drin = im_ring(punkte, gb, gl)
+    for insel in inseln:
+        drin &= ~im_ring(insel, gb, gl)
     if drin.any():
         z = hoehen.abtasten(gb[drin], gl[drin])
         z = z[np.isfinite(z)]
@@ -688,8 +692,10 @@ def main() -> int:
     see_punkte = bytearray()
     see_anzahl = 0
     punkt_anzahl = 0
-    for name, osm_ele, punkte in sammler.seen.values():
-        if np.allclose(punkte[0], punkte[-1]):
+    insel_bytes = bytearray()
+    insel_punkte = bytearray()
+    for name, osm_ele, punkte, inseln in sammler.seen.values():
+        if np.array_equal(punkte[0], punkte[-1]):
             punkte = punkte[:-1]
         if len(punkte) < 3:
             continue
@@ -698,13 +704,20 @@ def main() -> int:
         if len(behalten) < 3:
             continue
         punkte = punkte[behalten]
-        z = seespiegel(punkte, hoehen, osm_ele)
+        z = seespiegel(punkte, hoehen, osm_ele, inseln)
         if z is None:
             continue
         see_bytes += struct.pack("<iiii", name_index(name or "See"), halb(z * 10), punkt_anzahl, len(punkte))
         for b, l in punkte:
             see_punkte += struct.pack("<ii", halb(float(b) * MIKRO), halb(float(l) * MIKRO))
         punkt_anzahl += len(punkte)
+        for ring in inseln:
+            ring = ring[:-1] if np.array_equal(ring[0], ring[-1]) else ring
+            if len(ring) < 3:
+                continue
+            insel_bytes += struct.pack("<iii", see_anzahl, len(insel_punkte) // 8, len(ring))
+            for b, l in ring:
+                insel_punkte += struct.pack("<ii", halb(float(b) * MIKRO), halb(float(l) * MIKRO))
         see_anzahl += 1
     print(f"  {see_anzahl} Seen mit {punkt_anzahl} Uferpunkten")
 
@@ -716,8 +729,9 @@ def main() -> int:
     orte_ab = KOPF + 12 * n + ausgerichtet(len(kanten)) + ausgerichtet(len(geometrie)) + ausgerichtet(len(start_bytes)) \
         + ausgerichtet(len(namen_bytes))
     seen_ab = (orte_ab + ausgerichtet(len(orte_bytes))) if see_anzahl else 0
-    kopf = struct.pack("<8siiiiiiiiiii", MAGIC, VERSION, n, m, geo_anzahl, len(starts), len(namen_bytes),
-                       int(stand.replace("-", "")), orte_anzahl, orte_ab, see_anzahl, seen_ab)
+    insel_ab = seen_ab + len(see_bytes) + len(see_punkte) if insel_bytes else 0
+    kopf = struct.pack("<8s" + "i" * 13, MAGIC, VERSION, n, m, geo_anzahl, len(starts), len(namen_bytes),
+                       int(stand.replace("-", "")), orte_anzahl, orte_ab, see_anzahl, seen_ab, len(insel_bytes) // 12, insel_ab)
     kopf += bytes(KOPF - len(kopf))
     knoten = np.zeros(n, dtype=[("b", "<i4"), ("l", "<i4"), ("z", "<i4")])
     knoten["b"] = np.floor(kb * MIKRO + 0.5)
@@ -727,7 +741,7 @@ def main() -> int:
     teil = a.ausgabe.with_name(a.ausgabe.name + ".teil")
     with open(teil, "wb") as f:
         for teilstueck in (kopf, knoten.tobytes(), kanten, geometrie, start_bytes, namen_bytes, orte_bytes,
-                           see_bytes + see_punkte):
+                           see_bytes + see_punkte, insel_bytes + insel_punkte):
             f.write(teilstueck)
             f.write(bytes(-len(teilstueck) % 4))  # 4-Byte-Grenzen
     teil.replace(a.ausgabe)
