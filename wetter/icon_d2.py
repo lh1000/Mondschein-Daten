@@ -41,6 +41,27 @@ Optionale Zusatzdatei „MSDICKE1“ (--dicke, Meilenstein 78, docs/mathe.md 26.
              (Eiswasserpfad) als q = round(10 · sqrt(g/m²)), höchstens 254; 255 = fehlt.
 Die App liest sie nur, wenn sie da ist (core: Wolkendicke); sonst rechnet sie wie bisher.
 
+Optionale Zusatzdatei „MSDICKE2“ (--dicke2, Meilenstein 144a, docs/mathe.md 26.7), Nachfolger von MSDICKE1 mit mehr
+2D-Feldern; gleiche Kacheln, die Datei nennt ihre Felder selbst (fehlt ein Feld beim DWD, fehlt es in der Datei):
+    8 B   Kennung b"MSDICKE2"
+    i64   Start des Modelllaufs, i32 Stunden H, i32 Felder F, i32 Ebenen E
+    F × 12 B  Feldnamen (ASCII, mit NUL aufgefüllt), in der Reihenfolge der Blöcke
+    je Ebene 5 × i32 wie oben
+    Inhaltsverzeichnis: H × E Blöcke (i64 Versatz, i32 Länge)
+    Blöcke zlib: u8 [Feld][Zeile][Spalte] (Feld für Feld), 255 = fehlt; Kodierung je Feld:
+             CLCH, CLCM, CLCL, CLCT_MOD   Bedeckung in %, 5-%-Stufen (CLCT_MOD als Anteil 0…1 geliefert → · 100)
+             TQI, TQC                     Eis-/Flüssigwasserpfad q = round(10 · sqrt(g/m²)), höchstens 254
+             HBAS_CON, HTOP_CON, HTOP_DC  Höhe über dem Meer q = round(h / 100 m), höchstens 254; 255 auch
+                                          „keine Konvektion“ (Wert fehlt oder ≤ 0)
+             CAPE_ML                      q = round(3 · sqrt(J/kg)), höchstens 254 (bis 7168 J/kg)
+             LPI (bzw. LPI_MAX)           q = round(10 · sqrt(J/kg)), höchstens 254
+             HZEROCL                      Nullgradgrenze über dem Meer q = round(h / 50 m), höchstens 254; ≤ 0: fehlt
+             ASWDIR_S, ASWDIFD_S          direkte bzw. diffuse Sonnenstrahlung am Boden, Mittel der Stunde vor der
+                                          Vorhersagestunde in W/m²: q = round(F / 4), höchstens 254. ICON liefert das
+                                          Mittel seit Laufbeginn A_n; Stundenmittel F_n = n·A_n − (n−1)·A_(n−1),
+                                          Stunde 0 fehlt.
+Geht bei MSDICKE2 etwas schief, bleiben Wolkendatei, MSDICKE1 und Bodenwetter unberührt.
+
 Optionale Zusatzdatei „MSBODEN1“ (--boden, Meilenstein 83, docs/mathe.md 31.1): Bodenwetter, nur die feinen Kacheln
 (Schritt 1, 0,02°), 2D-Felder je Stunde:
     8 B   Kennung b"MSBODEN1"
@@ -93,6 +114,13 @@ KENNUNG = b"MSWOLKE1"
 KENNUNG_DICKE = b"MSDICKE1"
 # Felder der Zusatzdatei (Reihenfolge im Block)
 DICKE_FELDER = ("CLCH", "CLCM", "CLCL", "TQI")
+KENNUNG_DICKE2 = b"MSDICKE2"
+# Felder der Zusatzdatei MSDICKE2 (Meilenstein 144a, Reihenfolge im Block); je Feld die Namen, unter denen der DWD
+# es anbieten könnte (der erste vorhandene gilt und steht in der Datei)
+DICKE2_FELDER = (("CLCH",), ("CLCM",), ("CLCL",), ("TQI",), ("TQC",), ("CLCT_MOD",), ("HBAS_CON",), ("HTOP_CON",),
+                 ("HTOP_DC",), ("CAPE_ML",), ("LPI", "LPI_MAX"), ("HZEROCL",), ("ASWDIR_S",), ("ASWDIFD_S",))
+# Strahlung: in ICON Mittel seit Laufbeginn, in der Datei Stundenmittel
+DICKE2_MITTEL = ("ASWDIR_S", "ASWDIFD_S")
 KENNUNG_BODEN = b"MSBODEN1"
 # Felder der Zusatzdatei Bodenwetter (Reihenfolge im Block) und ihre Höhe über Grund (für das URL-Schema v1)
 BODEN_FELDER = ("T_2M", "RELHUM_2M", "U_10M", "V_10M", "VMAX_10M")
@@ -331,6 +359,195 @@ def dicke_schreiben(ziel: Path, lauf_zeit: dt.datetime, ebenen: list["Ebene"], b
     return ziel.stat().st_size
 
 
+def dicke2_kodieren(name: str, w: np.ndarray) -> np.ndarray:
+    """Ein Feld einer Ebene (NaN = fehlt; Einheiten wie ICON: %, kg/m², m, J/kg, W/m²) → u8 nach Kopf von MSDICKE2."""
+    w = np.asarray(w, dtype=np.float64)
+    with np.errstate(invalid="ignore"):
+        if name in ("CLCH", "CLCM", "CLCL", "CLCT_MOD"):
+            q = np.clip(np.round(w / STUFE) * STUFE, 0, 100)
+        elif name in ("TQI", "TQC"):
+            q = np.clip(np.round(10 * np.sqrt(np.clip(w, 0, None) * 1000)), 0, 254)
+        elif name in ("HBAS_CON", "HTOP_CON", "HTOP_DC"):
+            w = np.where(w > 0, w, np.nan)
+            q = np.clip(np.round(w / 100), 0, 254)
+        elif name == "CAPE_ML":
+            q = np.clip(np.round(3 * np.sqrt(np.clip(w, 0, None))), 0, 254)
+        elif name in ("LPI", "LPI_MAX"):
+            q = np.clip(np.round(10 * np.sqrt(np.clip(w, 0, None))), 0, 254)
+        elif name == "HZEROCL":
+            w = np.where(w > 0, w, np.nan)
+            q = np.clip(np.round(w / 50), 0, 254)
+        elif name in DICKE2_MITTEL:
+            q = np.clip(np.round(np.clip(w, 0, None) / 4), 0, 254)
+        else:
+            raise ValueError(f"unbekanntes Feld {name}")
+        return np.where(np.isnan(w), FEHLT, q).astype(np.uint8)
+
+
+def stundenmittel(jetzt: np.ndarray, vorher: np.ndarray | None, n: int) -> np.ndarray:
+    """Mittel der Stunde n aus den Mitteln seit Laufbeginn A_n und A_(n−1): n·A_n − (n−1)·A_(n−1) (FEHLWERT → NaN)."""
+    a = np.where(np.asarray(jetzt) >= FEHLWERT, np.nan, jetzt).astype(np.float64)
+    if n <= 1:
+        return a
+    if vorher is None:
+        return np.full_like(a, np.nan)
+    b = np.where(np.asarray(vorher) >= FEHLWERT, np.nan, vorher).astype(np.float64)
+    return n * a - (n - 1) * b
+
+
+def dicke2_schreiben(ziel: Path, lauf_zeit: dt.datetime, ebenen: list["Ebene"], namen: list[str],
+                     bloecke: list[bytes], stunden: int) -> int:
+    """Schreibt die Zusatzdatei MSDICKE2 (Feldnamen im Kopf, Blöcke je Stunde und Ebene); gibt die Größe zurück."""
+    kopf = io.BytesIO()
+    kopf.write(KENNUNG_DICKE2)
+    kopf.write(struct.pack("<qiii", int(lauf_zeit.timestamp()), stunden, len(namen), len(ebenen)))
+    for n in namen:
+        roh = n.encode("ascii")
+        if len(roh) > 12:
+            raise ValueError(f"Feldname zu lang: {n}")
+        kopf.write(roh.ljust(12, b"\0"))
+    for e in ebenen:
+        kopf.write(struct.pack("<iiiii", e.i0, e.j0, e.zeilen, e.spalten, e.schritt))
+    versatz = kopf.tell() + len(bloecke) * 12
+    for b in bloecke:
+        kopf.write(struct.pack("<qi", versatz, len(b)))
+        versatz += len(b)
+    ziel.parent.mkdir(parents=True, exist_ok=True)
+    teil = ziel.with_suffix(".part")
+    with open(teil, "wb") as f:
+        f.write(kopf.getvalue())
+        for b in bloecke:
+            f.write(b)
+    teil.replace(ziel)
+    return ziel.stat().st_size
+
+
+def _werte(f):
+    """Werte eines geladenen Felds (v1: Feld, alt: (Feld, Breite, Länge))."""
+    return f[0] if isinstance(f, tuple) else f
+
+
+def _mit_werten(f, w):
+    return (w, f[1], f[2]) if isinstance(f, tuple) else w
+
+
+def dicke_aufbereiten(ziel1: Path | None, ziel2: Path | None, lauf_zeit: dt.datetime, ebenen: list["Ebene"],
+                      stunden: list[int], ausschnitt, feld2d, vorhanden, pool) -> tuple[dict | None, dict | None]:
+    """Schreibt MSDICKE1 und/oder MSDICKE2 in einem Durchgang (jedes 2D-Feld wird nur einmal geladen).
+
+    MSDICKE1 bricht wie bisher ab, wenn eines seiner vier Felder fehlt. Für MSDICKE2 prüft [vorhanden] vorab je Feld,
+    ob es der DWD anbietet (Name oder None); fehlende Felder fallen weg, einzelne fehlende Stunden werden 255.
+    Fehler in einer Datei lassen die andere unberührt. Gibt die Einträge für wolken.json zurück.
+    """
+    namen2: list[str] = []
+    if ziel2:
+        # Vorab je Feld nachsehen (parallel, damit ein langsames Verzeichnis nicht je Feld wartet)
+        da = dict(zip([q for k in DICKE2_FELDER for q in k], pool.map(vorhanden, [q for k in DICKE2_FELDER for q in k])))
+        for kandidaten in DICKE2_FELDER:
+            name = next((q for q in kandidaten if da[q]), None)
+            if name:
+                namen2.append(name)
+            else:
+                print(f"Dicke2: Feld {'/'.join(kandidaten)} beim DWD nicht gefunden, weggelassen", flush=True)
+        if not namen2:
+            print("Dicke2: keine Felder gefunden, übersprungen", flush=True)
+    ok1, ok2 = ziel1 is not None, bool(namen2)
+    liste = list(dict.fromkeys((list(DICKE_FELDER) if ok1 else []) + namen2))
+    b1: list[bytes] = []
+    b2: list[bytes] = []
+    vorher: dict[str, object] = {}
+    fehlend: dict[str, int] = {}
+    pruefung: dict[str, list[str]] = {q: [] for q in DICKE2_MITTEL}
+
+    def lade(q: str, t: int):
+        if q in DICKE2_MITTEL and t == 0:
+            return None  # Mittel seit Laufbeginn zur Stunde 0: keine Stunde davor
+        try:
+            # Fehlende Datei abwarten (der DWD lädt nicht der Reihe nach hoch): die vier Felder von MSDICKE1 wie bisher
+            # bis 10 min, die neuen bis 3 min; ein Feld, das schon einmal fehlte, kaum noch
+            return feld2d(q, t, 1 if fehlend.get(q) else (10 if q in DICKE_FELDER else 3))
+        except Exception:  # noqa: BLE001
+            fehlend[q] = fehlend.get(q, 0) + 1
+            return None
+
+    for t in stunden:
+        roh = dict(zip(liste, pool.map(lambda q: lade(q, t), liste)))
+        if ok1:
+            try:
+                if any(roh[q] is None for q in DICKE_FELDER):
+                    raise ValueError(f"Feld fehlt zur Stunde {t}: {[q for q in DICKE_FELDER if roh[q] is None]}")
+                for n, e in enumerate(ebenen):
+                    w = [ausschnitt(roh[q], n, e, True) for q in DICKE_FELDER]
+                    b1.append(zlib.compress(dicke_kodieren(*w).tobytes(), 9))
+            except Exception as fehler:  # noqa: BLE001
+                print(f"Zusatzdatei Dicke übersprungen: {fehler}", flush=True)
+                ok1, b1 = False, []
+        if ok2:
+            try:
+                felder = {}
+                for q in namen2:
+                    f = roh.get(q)
+                    if q in DICKE2_MITTEL:
+                        neu = None
+                        if f is not None:
+                            m = stundenmittel(_werte(f), None if vorher.get(q) is None else _werte(vorher[q]), t)
+                            neu = _mit_werten(f, m)
+                            pruefung[q].append(f"{t}:{np.nanmax(m):.0f}/{np.nanmin(m):.0f}" if np.isfinite(m).any() else f"{t}:-")
+                        vorher[q] = f
+                        f = neu
+                    elif q == "CLCT_MOD" and f is not None:
+                        w = np.where(np.asarray(_werte(f)) >= FEHLWERT, np.nan, _werte(f))
+                        if np.isfinite(w).any() and np.nanmax(w) <= 1.0 + 1e-6:
+                            f = _mit_werten(f, w * 100)  # als Anteil geliefert
+                    felder[q] = f
+                for n, e in enumerate(ebenen):
+                    teile = [dicke2_kodieren(q, np.full((e.zeilen, e.spalten), np.nan) if felder[q] is None
+                                             else ausschnitt(felder[q], n, e, True)) for q in namen2]
+                    b2.append(zlib.compress(np.stack(teile, axis=0).tobytes(), 9))
+            except Exception as fehler:  # noqa: BLE001
+                print(f"Zusatzdatei Dicke2 übersprungen: {fehler}", flush=True)
+                ok2, b2 = False, []
+        if not ok1 and not ok2:
+            break
+
+    if fehlend:
+        print(f"Dicke: fehlende Felder (Stunden) {fehlend}", flush=True)
+    for q, z in pruefung.items():
+        if z:
+            # Prüfung der Rückrechnung (Recherche A70): Stundenmittel max/min je Stunde in W/m²; deutlich negative
+            # Werte oder Nachtstunden über 0 hießen, dass ICON kein Mittel seit Laufbeginn liefert
+            print(f"Dicke2: {q} Stundenmittel max/min W/m² je Stunde: {' '.join(z)}", flush=True)
+    eintrag1 = eintrag2 = None
+    if ok1:
+        g = dicke_schreiben(ziel1, lauf_zeit, ebenen, b1, len(stunden))
+        eintrag1 = {"datei": ziel1.name, "groesse": g, "sha256": hashlib.sha256(ziel1.read_bytes()).hexdigest()}
+        print(f"{ziel1}: {g / 1e6:.2f} MB", flush=True)
+    if ok2:
+        try:
+            g = dicke2_schreiben(ziel2, lauf_zeit, ebenen, namen2, b2, len(stunden))
+            eintrag2 = {"datei": ziel2.name, "groesse": g, "sha256": hashlib.sha256(ziel2.read_bytes()).hexdigest(),
+                        "felder": namen2}
+            print(f"{ziel2}: {g / 1e6:.2f} MB, Felder {', '.join(namen2)}", flush=True)
+        except Exception as fehler:  # noqa: BLE001
+            print(f"Zusatzdatei Dicke2 übersprungen: {fehler}", flush=True)
+    return eintrag1, eintrag2
+
+
+def v1_pfad(param: str) -> str:
+    """Ebenenpfad eines 2D-Felds im Schema v1, aus dem Verzeichnis gelesen: "" (ohne Ebene, wie CLCH) oder z. B.
+    "/lvt1/1/lv1/0". Fehlt das Feld, Ausnahme."""
+    pfad = ""
+    for _ in range(6):
+        text = laden(f"{QUELLE_V1}/{param}{pfad}/", warten_404=0).decode()
+        namen = [n for n in re.findall(r'href="([^"/?]+)/"', text) if n not in (".", "..")]
+        if "r" in namen:
+            return pfad
+        if not namen:
+            break
+        pfad += "/" + namen[0]
+    raise ValueError(f"{param}: kein Lauf-Verzeichnis gefunden")
+
+
 def magnus_feuchte(t_k: np.ndarray, td_k: np.ndarray) -> np.ndarray:
     """Relative Feuchte in % aus Temperatur und Taupunkt (K), Magnus über Wasser (a = 17,62, b = 243,12 °C)."""
     t, td = t_k - 273.15, td_k - 273.15
@@ -454,6 +671,28 @@ def boden_aufbereiten(ziel: Path, lauf_zeit: dt.datetime, ebenen: list["Ebene"],
     return {"datei": ziel.name, "groesse": groesse, "sha256": hashlib.sha256(ziel.read_bytes()).hexdigest()}
 
 
+def felder_pruefen(lauf: str) -> None:
+    """Listet für den Workflow, welche Felder von MSDICKE2 der DWD im Schema v1 anbietet (Weg, Stunde 1 und 48 da?),
+    und alle Parameter des Verzeichnisses, deren Name nach Wolken, Strahlung oder Konvektion klingt."""
+    try:
+        text = laden(f"{QUELLE_V1}/", warten_404=0).decode()
+        alle = sorted(set(n for n in re.findall(r'href="([^"/?]+)/"', text) if n not in (".", "..")))
+        muster = re.compile(r"^(CL|TQ|H(BAS|TOP|ZERO)|CAPE|CIN|LPI|ASW|ASOB|SOB|DURSUN|SYN|WW|TOT_PREC|SNOW|RAIN)")
+        print(f"DWD v1: {len(alle)} Parameter; davon passend: {' '.join(n for n in alle if muster.match(n))}", flush=True)
+    except Exception as fehler:  # noqa: BLE001
+        print(f"DWD v1: Verzeichnis nicht lesbar: {fehler}", flush=True)
+    for kandidaten in DICKE2_FELDER:
+        for q in kandidaten:
+            try:
+                weg = v1_pfad(q)
+                liste = laden(f"{QUELLE_V1}/{q}{weg}/r/{v1_lauf(lauf)}/s/", warten_404=0).decode()
+                stunden = sorted(set(int(h) for h in re.findall(r"PT(\d{3})H00M\.grib2", liste)))
+                print(f"  {q:10s} Weg '{weg}', {len(stunden)} Stunden"
+                      f"{f' ({stunden[0]}…{stunden[-1]})' if stunden else ''}", flush=True)
+            except Exception as fehler:  # noqa: BLE001
+                print(f"  {q:10s} fehlt ({fehler})", flush=True)
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--ziel", type=Path)
@@ -464,6 +703,9 @@ def main() -> None:
     p.add_argument("--parallel", type=int, default=16)
     p.add_argument("--quelle", choices=("v1", "alt"), default="v1", help="URL-Schema des DWD (alt endet nach dem 30.11.2026)")
     p.add_argument("--dicke", type=Path, help="zusätzlich die Datei MSDICKE1 (CLCH, CLCM, CLCL, TQI) schreiben")
+    p.add_argument("--dicke2", type=Path, help="zusätzlich die Datei MSDICKE2 (Meilenstein 144a, Felder im Kopf) schreiben")
+    p.add_argument("--felder-pruefen", action="store_true",
+                   help="nur nachsehen, welche 2D-Felder der Datei MSDICKE2 der DWD für den Lauf anbietet (Schema v1)")
     p.add_argument("--boden", type=Path, help="zusätzlich die Datei MSBODEN1 (T_2M, RELHUM_2M, U/V_10M, VMAX_10M) schreiben")
     a = p.parse_args()
 
@@ -473,6 +715,9 @@ def main() -> None:
     if a.nur_lauf:
         print(lauf)
         return
+    if a.felder_pruefen:
+        felder_pruefen(lauf)
+        return
     if a.ziel is None:
         p.error("--ziel fehlt")
     print(f"Lauf {lauf} (Quelle {a.quelle})", flush=True)
@@ -480,6 +725,7 @@ def main() -> None:
     print(f"{len(ebenen)} Kacheln", flush=True)
     pool = ThreadPoolExecutor(a.parallel)
 
+    wege2d: dict[str, str] = {}
     if v1:
         gitter = Dreiecksgitter(lauf)
         indizes = [gitter.index(e) for e in ebenen]
@@ -492,9 +738,20 @@ def main() -> None:
         def ausschnitt(f, n: int, e: Ebene, mittel: bool) -> np.ndarray:
             return e.zusammenfassen(auf_ebene(f, indizes[n]), mittel)
 
-        def feld2d(param: str, t: int):
-            # 2D-Felder im neuen Schema ohne Ebenenangabe (wie CLAT/CLON); nicht gegen den Server geprüft
-            return grib_werte(laden(v1_url(param, lauf, t, None)))
+        def feld2d(param: str, t: int, warten: int = 10):
+            # 2D-Felder im neuen Schema ohne Ebenenangabe (wie CLAT/CLON, für CLCH … TQI bewährt); für die Felder von
+            # MSDICKE2 gilt der Weg aus dem Verzeichnis (v1_pfad), falls dort einer gefunden wurde
+            weg = wege2d.get(param, "")
+            return grib_werte(laden(f"{QUELLE_V1}/{param}{weg}/r/{v1_lauf(lauf)}/s/PT{t:03d}H00M.grib2", warten_404=warten))
+
+        def vorhanden(param: str) -> bool:
+            try:
+                wege2d[param] = v1_pfad(param)
+                liste = laden(f"{QUELLE_V1}/{param}{wege2d[param]}/r/{v1_lauf(lauf)}/s/", warten_404=1).decode()
+                return "PT001H00M.grib2" in liste
+            except Exception:  # noqa: BLE001
+                wege2d.pop(param, None)
+                return False
     else:
         def feld(param: str, t: int, k: int):
             return grib_feld(laden(datei_url(lauf, param.lower(), t, k)))
@@ -502,10 +759,17 @@ def main() -> None:
         def ausschnitt(f, n: int, e: Ebene, mittel: bool) -> np.ndarray:
             return e.ausschneiden(f[0], f[1], f[2], mittel)
 
-        def feld2d(param: str, t: int):
+        def feld2d(param: str, t: int, warten: int = 10):
             p2 = param.lower()
             return grib_feld(laden(f"{QUELLE}/{lauf[8:10]}/{p2}/icon-d2_germany_regular-lat-lon_single-level_"
-                                   f"{lauf}_{t:03d}_2d_{p2}.grib2.bz2"))
+                                   f"{lauf}_{t:03d}_2d_{p2}.grib2.bz2", warten_404=warten))
+
+        def vorhanden(param: str) -> bool:
+            try:
+                feld2d(param, 1, 0)
+                return True
+            except Exception:  # noqa: BLE001
+                return False
 
     # Bodenwetter (Meilenstein 83): 2D-Felder in fester Höhe über Grund. Im Schema v1 ist der Pfad nicht gegen den
     # Server geprüft; versucht wird ohne Ebene (wie CLAT, CLON, CLCH) und mit „Höhe über Grund“ (lvt1 103).
@@ -583,21 +847,15 @@ def main() -> None:
     teil.replace(a.ziel)
     groesse = a.ziel.stat().st_size
 
-    # Zusatzdatei Dicke: Fehler dort lassen die Wolkendatei unberührt (die App fällt ohne sie zurück)
-    dicke = None
-    if a.dicke:
+    # Zusatzdateien Dicke (MSDICKE1) und Dicke2 (MSDICKE2, Meilenstein 144a): Fehler dort lassen die Wolkendatei unberührt
+    # (die App fällt ohne sie zurück)
+    dicke = dicke2 = None
+    if a.dicke or a.dicke2:
         try:
-            dbloecke = []
-            for t in stunden:
-                felder = dict(zip(DICKE_FELDER, pool.map(lambda q: feld2d(q, t), DICKE_FELDER)))
-                for n, e in enumerate(ebenen):
-                    w = [ausschnitt(felder[q], n, e, True) for q in DICKE_FELDER]
-                    dbloecke.append(zlib.compress(dicke_kodieren(*w).tobytes(), 9))
-            dgroesse = dicke_schreiben(a.dicke, lauf_zeit, ebenen, dbloecke, len(stunden))
-            dicke = {"datei": a.dicke.name, "groesse": dgroesse, "sha256": hashlib.sha256(a.dicke.read_bytes()).hexdigest()}
-            print(f"{a.dicke}: {dgroesse / 1e6:.2f} MB", flush=True)
+            dicke, dicke2 = dicke_aufbereiten(a.dicke, a.dicke2, lauf_zeit, ebenen, stunden, ausschnitt, feld2d,
+                                              vorhanden, pool)
         except Exception as fehler:  # noqa: BLE001
-            print(f"Zusatzdatei Dicke übersprungen: {fehler}", flush=True)
+            print(f"Zusatzdateien Dicke übersprungen: {fehler}", flush=True)
 
     # Zusatzdatei Bodenwetter (Meilenstein 83): eigener try-Block, Fehler lassen Wolken und Dicke unberührt
     boden = None
@@ -618,6 +876,8 @@ def main() -> None:
         }
         if dicke:
             beschreibung["dicke"] = dicke
+        if dicke2:
+            beschreibung["dicke2"] = dicke2
         if boden:
             beschreibung["boden"] = boden
         a.json.write_text(json.dumps(beschreibung, indent=2), encoding="utf-8")

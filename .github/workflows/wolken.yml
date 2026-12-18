@@ -57,14 +57,22 @@ jobs:
           echo "lauf=$neu" >> "$GITHUB_OUTPUT"
           if [ "$neu" = "$alt" ]; then echo "fertig=ja" >> "$GITHUB_OUTPUT"; fi
 
+      # Meilenstein 144a: welche 2D-Felder für MSDICKE2 bietet der DWD an (Namen und Pfade waren vorab ungeprüft)?
+      # Nur Ausgabe im Protokoll; icon_d2.py lässt fehlende Felder ohnehin weg.
+      - name: DWD-Felder prüfen
+        if: steps.pruefen.outputs.fertig != 'ja' && steps.pruefen.outputs.quelle == 'v1'
+        continue-on-error: true
+        timeout-minutes: 5
+        run: python wetter/icon_d2.py --felder-pruefen --quelle v1 --lauf "${{ steps.pruefen.outputs.lauf }}"
+
       - name: Aufbereiten
         if: steps.pruefen.outputs.fertig != 'ja'
         run: |
           lauf="${{ steps.pruefen.outputs.lauf }}"
           python -W ignore wetter/icon_d2.py --quelle "${{ steps.pruefen.outputs.quelle }}" --lauf "$lauf" --ziel mondschein-wolken.bin --json wolken.json \
-              --dicke mondschein-wolkendicke.bin --boden mondschein-boden.bin \
+              --dicke mondschein-wolkendicke.bin --dicke2 mondschein-wolkendicke2.bin --boden mondschein-boden.bin \
             || python -W ignore wetter/icon_d2.py --quelle alt --lauf "$lauf" --ziel mondschein-wolken.bin --json wolken.json \
-              --dicke mondschein-wolkendicke.bin --boden mondschein-boden.bin
+              --dicke mondschein-wolkendicke.bin --dicke2 mondschein-wolkendicke2.bin --boden mondschein-boden.bin
 
       - name: Veröffentlichen
         if: steps.pruefen.outputs.fertig != 'ja'
@@ -77,6 +85,8 @@ jobs:
           gh release upload wolken mondschein-wolken.bin --clobber
           # Zusatzdatei Dicke (Meilenstein 78, optional): nur, wenn icon_d2.py sie geschrieben hat
           if [ -f mondschein-wolkendicke.bin ]; then gh release upload wolken mondschein-wolkendicke.bin --clobber; fi
+          # Zusatzdatei Dicke 2 (Mondschein Meilenstein 144a, optional, mehr Felder): bleibt neben MSDICKE1, bis alle App-Stände sie lesen
+          if [ -f mondschein-wolkendicke2.bin ]; then gh release upload wolken mondschein-wolkendicke2.bin --clobber; fi
           # Zusatzdatei Bodenwetter (Meilenstein 83, optional): nur, wenn icon_d2.py sie geschrieben hat
           if [ -f mondschein-boden.bin ]; then gh release upload wolken mondschein-boden.bin --clobber; fi
           gh release upload wolken wolken.json --clobber
