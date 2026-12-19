@@ -151,6 +151,10 @@ FEHLWERT = 1e20
 ENTSCHLUESSELN = threading.Lock()
 
 
+# Wartezeiten auf fehlende DWD-Dateien und Wiederholungen nach Fehlern, für die Zusammenfassung am Ende
+WARTEZEIT = {"minuten": 0, "dateien": 0, "wiederholungen": 0}
+
+
 def laden(url: str, versuche: int = 4, warten_404: int = 10) -> bytes:
     """Lädt eine Datei. Fehlt sie (404), wartet es bis zu warten_404 Minuten: Der DWD lädt die Dateien
     eines Laufs nicht der Reihe nach hoch, die letzte Stunde kann vor einzelnen früheren da sein."""
@@ -167,11 +171,17 @@ def laden(url: str, versuche: int = 4, warten_404: int = 10) -> bytes:
                 time.sleep(2 * n)
                 continue
             fehlt += 1
+            WARTEZEIT["minuten"] += 1
+            if fehlt == 1:
+                WARTEZEIT["dateien"] += 1
+                print(f"    wartet auf DWD-Datei (noch nicht da): {url.split('/data/')[-1]}", flush=True)
             time.sleep(60)
-        except Exception:
+        except Exception as fehler:
             if n >= versuche - 1:
                 raise
             n += 1
+            WARTEZEIT["wiederholungen"] += 1
+            print(f"    neuer Versuch {n} nach Fehler ({type(fehler).__name__}): {url.split('/data/')[-1]}", flush=True)
             time.sleep(2 * n)
 
 
@@ -255,9 +265,43 @@ def v1_neuester_lauf() -> str:
             liste = laden(f"{QUELLE_V1}/CLC/lvt1/150/lv1/65/r/{v1_lauf(lauf)}/s/", warten_404=0).decode()
         except Exception:
             continue
-        if "PT048H00M.grib2" in liste:
+        if "PT048H00M.grib2" in liste and v1_vollstaendig(lauf):
             return lauf
     sys.exit("Kein vollständiger ICON-D2-Lauf gefunden (neues Schema)")
+
+
+# Weitere Verzeichnisse, deren Stunde 48 vor dem Start da sein muss (der DWD lädt nicht der Reihe nach hoch):
+# oberste und mittlere CLC-Fläche und die 2D-Felder der Zusatzdateien. Fehlt ein 2D-Feld ganz, zählt es nicht.
+VOLLSTAENDIG_CLC = (1, 30)
+VOLLSTAENDIG_2D = ("CLCH", "TQI", "TQC", "CLCT_MOD", "ASWDIR_S", "ASWDIFD_S", "HZEROCL")
+
+
+def v1_vollstaendig(lauf: str) -> bool:
+    """Ob die letzte Stunde des Laufs für alle geprüften Felder bereitliegt; meldet das erste fehlende."""
+    def da(weg: str) -> bool:
+        return "PT048H00M.grib2" in laden(f"{QUELLE_V1}/{weg}/r/{v1_lauf(lauf)}/s/", warten_404=0).decode()
+
+    for k in VOLLSTAENDIG_CLC:
+        try:
+            if not da(f"CLC/lvt1/150/lv1/{k}"):
+                print(f"Lauf {lauf}: CLC Fläche {k} Stunde 48 fehlt noch", file=sys.stderr)
+                return False
+        except Exception:  # noqa: BLE001
+            print(f"Lauf {lauf}: CLC Fläche {k} noch nicht da", file=sys.stderr)
+            return False
+    for param in VOLLSTAENDIG_2D:
+        try:
+            weg = param + v1_pfad(param)
+        except Exception:  # noqa: BLE001
+            continue  # Feld gibt es beim DWD nicht (z. B. HBAS_CON): kein Grund zu warten
+        try:
+            if not da(weg):
+                print(f"Lauf {lauf}: {param} Stunde 48 fehlt noch", file=sys.stderr)
+                return False
+        except Exception:  # noqa: BLE001
+            print(f"Lauf {lauf}: {param} noch nicht da", file=sys.stderr)
+            return False
+    return True
 
 
 class Dreiecksgitter:
@@ -470,8 +514,20 @@ def dicke_aufbereiten(ziel1: Path | None, ziel2: Path | None, lauf_zeit: dt.date
             fehlend[q] = fehlend.get(q, 0) + 1
             return None
 
-    for t in stunden:
-        roh = dict(zip(liste, pool.map(lambda q: lade(q, t), liste)))
+    # Vorauslesen: Die nächsten Stunden laden schon, während die aktuelle verarbeitet wird (die Stunden bleiben der
+    # Reihe nach, weil die Strahlung als Differenz zur Vorstunde gerechnet wird). VORLAUF begrenzt den Speicher.
+    vorlauf = 4
+    unterwegs: dict[int, dict] = {}
+
+    def anstossen(t: int):
+        unterwegs[t] = {q: pool.submit(lade, q, t) for q in liste}
+
+    for t in stunden[:vorlauf]:
+        anstossen(t)
+    for i, t in enumerate(stunden):
+        if i + vorlauf < len(stunden):
+            anstossen(stunden[i + vorlauf])
+        roh = {q: f.result() for q, f in unterwegs.pop(t).items()}
         if ok1:
             try:
                 if any(roh[q] is None for q in DICKE_FELDER):
@@ -820,7 +876,7 @@ def main() -> None:
             w = np.stack([ausschnitt(f, n, e, True) for f in felder], axis=-1)
             u8 = np.where(np.isnan(w), FEHLT, np.clip(np.round(w / STUFE) * STUFE, 0, 100)).astype(np.uint8)
             bloecke.append(zlib.compress(u8.tobytes(), 9))
-        print(f"  Stunde {t:2d} fertig", flush=True)
+        print(f"  Stunde {t:2d} fertig ({time.time() - beginn:.0f} s)", flush=True)
         return bloecke
 
     pool_innen = pool
@@ -884,6 +940,8 @@ def main() -> None:
     je_stunde = sum(len(b) for b in wolkenbloecke) / len(stunden)
     print(f"{a.ziel}: {groesse / 1e6:.1f} MB, je Stunde {je_stunde / 1e3:.0f} kB, Höhen "
           f"{sum(len(b) for b in hoehenbloecke) / 1e6:.1f} MB, {time.time() - beginn:.0f} s")
+    print(f"Wartezeit auf fehlende DWD-Dateien: {WARTEZEIT['minuten']} min bei {WARTEZEIT['dateien']} Dateien, "
+          f"{WARTEZEIT['wiederholungen']} Wiederholungen nach Fehlern", flush=True)
 
 
 if __name__ == "__main__":
