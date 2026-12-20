@@ -153,16 +153,23 @@ ENTSCHLUESSELN = threading.Lock()
 
 # Wartezeiten auf fehlende DWD-Dateien und Wiederholungen nach Fehlern, für die Zusammenfassung am Ende
 WARTEZEIT = {"minuten": 0, "dateien": 0, "wiederholungen": 0}
+OPTIONAL_FEHLT: set[str] = set()
 
 
-def laden(url: str, versuche: int = 4, warten_404: int = 10) -> bytes:
+def laden(url: str, versuche: int = 4, warten_404: int = 10, timeout: int = 60) -> bytes:
     """Lädt eine Datei. Fehlt sie (404), wartet es bis zu warten_404 Minuten: Der DWD lädt die Dateien
     eines Laufs nicht der Reihe nach hoch, die letzte Stunde kann vor einzelnen früheren da sein."""
     n = fehlt = 0
     while True:
         try:
-            with urllib.request.urlopen(url, timeout=60) as r:
-                return r.read()
+            with urllib.request.urlopen(url, timeout=timeout) as r:
+                daten = r.read()
+                erwartet = r.headers.get("Content-Length")
+                if erwartet is not None and len(daten) != int(erwartet):
+                    raise IOError(f"abgeschnittene DWD-Datei: {len(daten)} von {erwartet} Bytes")
+                if not daten:
+                    raise IOError("leere DWD-Datei")
+                return daten
         except urllib.error.HTTPError as fehler:
             if fehler.code != 404 or fehlt >= warten_404:
                 if fehler.code == 404 or n >= versuche - 1:
@@ -174,27 +181,66 @@ def laden(url: str, versuche: int = 4, warten_404: int = 10) -> bytes:
             WARTEZEIT["minuten"] += 1
             if fehlt == 1:
                 WARTEZEIT["dateien"] += 1
-                print(f"    wartet auf DWD-Datei (noch nicht da): {url.split('/data/')[-1]}", flush=True)
+                print(f"    wartet auf DWD-Datei (noch nicht da): {url.split('/data/')[-1]}", file=sys.stderr, flush=True)
             time.sleep(60)
         except Exception as fehler:
             if n >= versuche - 1:
                 raise
             n += 1
             WARTEZEIT["wiederholungen"] += 1
-            print(f"    neuer Versuch {n} nach Fehler ({type(fehler).__name__}): {url.split('/data/')[-1]}", flush=True)
+            print(f"    neuer Versuch {n}/{versuche - 1} nach Fehler ({type(fehler).__name__}): "
+                  f"{url.split('/data/')[-1]}", file=sys.stderr, flush=True)
             time.sleep(2 * n)
 
 
-def grib_feld(daten: bytes) -> tuple[np.ndarray, float, float]:
+def sha256_datei(datei: Path) -> str:
+    """Hash einer großen Datenanlage in kleinen Blöcken berechnen."""
+    digest = hashlib.sha256()
+    with datei.open("rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def manifest_eintrag(datei: Path, lauf: str, stunden: int, metadaten: dict | None = None) -> dict:
+    """Ein versioniertes Manifestobjekt; auch optionale Dateien tragen dieselbe Lauf- und Gültigkeitskennung."""
+    start = dt.datetime.strptime(lauf, "%Y%m%d%H").replace(tzinfo=dt.timezone.utc)
+    ende = start + dt.timedelta(hours=stunden - 1)
+    return {
+        **(metadaten or {}), "datei": datei.name, "groesse": datei.stat().st_size,
+        "sha256": sha256_datei(datei), "lauf": lauf,
+        "lauf_utc": start.isoformat(), "stunden": stunden,
+        "gueltig_von_utc": start.isoformat(), "gueltig_bis_utc": ende.isoformat(),
+    }
+
+
+def grib_feld(daten: bytes, lauf: str | None = None, stunde: int | None = None) -> tuple[np.ndarray, float, float]:
     """Entpackt eine GRIB2-Datei (bz2): Werte als Feld [Zeile von Süd][Spalte von West], Südwest-Ecke."""
     nachricht = bz2.decompress(daten)
     with ENTSCHLUESSELN:
-        return _entschluesseln(nachricht)
+        return _entschluesseln(nachricht, lauf, stunde)
 
 
-def _entschluesseln(nachricht: bytes) -> tuple[np.ndarray, float, float]:
+def _pruefe_grib_zeit(g, lauf: str, stunde: int) -> None:
+    """Prüft Referenzzeit und Gültigkeitszeit; bei statistischen Feldern ist forecastTime der Intervallstart."""
+    datum = int(eccodes.codes_get(g, "dataDate"))
+    uhr = int(eccodes.codes_get(g, "dataTime"))  # HHMM, nicht Stunde
+    start = dt.datetime.strptime(lauf, "%Y%m%d%H").replace(tzinfo=dt.timezone.utc)
+    if datum != int(start.strftime("%Y%m%d")) or uhr != start.hour * 100:
+        raise ValueError(f"falscher GRIB-Modelllauf: erwartet {lauf}, erhalten {datum}{uhr:04d}")
+    gueltig = start + dt.timedelta(hours=stunde)
+    vd = int(eccodes.codes_get(g, "validityDate"))
+    vu = int(eccodes.codes_get(g, "validityTime"))
+    if vd != int(gueltig.strftime("%Y%m%d")) or vu != gueltig.hour * 100:
+        raise ValueError(f"falsche GRIB-Gültigkeitszeit: erwartet {gueltig:%Y%m%d%H}, erhalten {vd}{vu:04d}")
+
+
+def _entschluesseln(nachricht: bytes, lauf: str | None = None,
+                    stunde: int | None = None) -> tuple[np.ndarray, float, float]:
     g = eccodes.codes_new_from_message(nachricht)
     try:
+        if lauf is not None and stunde is not None:
+            _pruefe_grib_zeit(g, lauf, stunde)
         ni = eccodes.codes_get(g, "Ni")
         nj = eccodes.codes_get(g, "Nj")
         lat0 = eccodes.codes_get(g, "latitudeOfFirstGridPointInDegrees")
@@ -244,11 +290,17 @@ def v1_url(param: str, lauf: str, stunde: int, flaeche: int | None) -> str:
     return f"{QUELLE_V1}/{param}{ebene}/r/{v1_lauf(lauf)}/s/PT{stunde:03d}H00M.grib2"
 
 
-def grib_werte(daten: bytes) -> np.ndarray:
-    """Werte einer GRIB2-Nachricht ohne Gitterangaben (Dreiecksgitter), fehlende als FEHLWERT."""
+def grib_werte(daten: bytes, lauf: str | None = None, stunde: int | None = None) -> np.ndarray:
+    """Werte einer GRIB2-Nachricht ohne Gitterangaben (Dreiecksgitter), fehlende als FEHLWERT.
+
+    Bei Schema v1 müssen Modelllauf und Vorhersagestunde zum angeforderten URL passen; so kann ein
+    zwischengespeicherter oder falsch gerouteter GRIB-Block keinen gültigen Datei-Lauf verfälschen.
+    """
     with ENTSCHLUESSELN:
         g = eccodes.codes_new_from_message(daten)
         try:
+            if lauf is not None and stunde is not None:
+                _pruefe_grib_zeit(g, lauf, stunde)
             eccodes.codes_set(g, "missingValue", FEHLWERT)
             return eccodes.codes_get_values(g)
         finally:
@@ -270,14 +322,14 @@ def v1_neuester_lauf() -> str:
     sys.exit("Kein vollständiger ICON-D2-Lauf gefunden (neues Schema)")
 
 
-# Weitere Verzeichnisse, deren Stunde 48 vor dem Start da sein muss (der DWD lädt nicht der Reihe nach hoch):
-# oberste und mittlere CLC-Fläche und die 2D-Felder der Zusatzdateien. Fehlt ein 2D-Feld ganz, zählt es nicht.
+# Optionalprodukte werden protokolliert, aber sie dürfen den vollständigen 3D-Basislauf nicht blockieren.
+# Falls vorhanden, wird später beim Schreiben der jeweiligen Zusatzdatei auf Stundenlücken geprüft.
 VOLLSTAENDIG_CLC = (1, 30)
 VOLLSTAENDIG_2D = ("CLCH", "TQI", "TQC", "CLCT_MOD", "ASWDIR_S", "ASWDIFD_S", "HZEROCL")
 
 
 def v1_vollstaendig(lauf: str) -> bool:
-    """Ob die letzte Stunde des Laufs für alle geprüften Felder bereitliegt; meldet das erste fehlende."""
+    """Ob die Pflichtfelder der Basiswolkendatei komplett sind; optionale DWD-Produkte werden separat gemeldet."""
     def da(weg: str) -> bool:
         return "PT048H00M.grib2" in laden(f"{QUELLE_V1}/{weg}/r/{v1_lauf(lauf)}/s/", warten_404=0).decode()
 
@@ -292,16 +344,35 @@ def v1_vollstaendig(lauf: str) -> bool:
     for param in VOLLSTAENDIG_2D:
         try:
             weg = param + v1_pfad(param)
-        except Exception:  # noqa: BLE001
-            continue  # Feld gibt es beim DWD nicht (z. B. HBAS_CON): kein Grund zu warten
+        except Exception as fehler:  # noqa: BLE001
+            OPTIONAL_FEHLT.add(param)
+            print(f"Lauf {lauf}: optionales DWD-Produkt {param} fehlt ({type(fehler).__name__})", file=sys.stderr)
+            continue
         try:
             if not da(weg):
-                print(f"Lauf {lauf}: {param} Stunde 48 fehlt noch", file=sys.stderr)
-                return False
-        except Exception:  # noqa: BLE001
-            print(f"Lauf {lauf}: {param} noch nicht da", file=sys.stderr)
-            return False
+                OPTIONAL_FEHLT.add(param)
+                print(f"Lauf {lauf}: optionales DWD-Produkt {param}, Stunde 48 noch nicht da", file=sys.stderr)
+        except Exception as fehler:  # noqa: BLE001
+            OPTIONAL_FEHLT.add(param)
+            print(f"Lauf {lauf}: optionales DWD-Produkt {param} nicht vollständig prüfbar "
+                  f"({type(fehler).__name__})", file=sys.stderr)
     return True
+
+
+def v1_produkt_vorhanden(param: str, lauf: str, wege2d: dict[str, str]) -> bool:
+    """Prüft das optionale erste 2D-Produkt und merkt fehlende Produkte für den einmaligen Nachlauf vor."""
+    try:
+        wege2d[param] = v1_pfad(param)
+        liste = laden(f"{QUELLE_V1}/{param}{wege2d[param]}/r/{v1_lauf(lauf)}/s/", warten_404=1).decode()
+        da = "PT001H00M.grib2" in liste
+        if not da:
+            OPTIONAL_FEHLT.add(param)
+            print(f"Lauf {lauf}: optionales DWD-Produkt {param}, Stunde 1 noch nicht da", file=sys.stderr)
+        return da
+    except Exception:  # noqa: BLE001
+        wege2d.pop(param, None)
+        OPTIONAL_FEHLT.add(param)
+        return False
 
 
 class Dreiecksgitter:
@@ -309,8 +380,8 @@ class Dreiecksgitter:
 
     def __init__(self, lauf: str):
         from scipy.spatial import cKDTree
-        b = grib_werte(laden(v1_url("CLAT", lauf, 0, None)))
-        l = grib_werte(laden(v1_url("CLON", lauf, 0, None)))
+        b = grib_werte(laden(v1_url("CLAT", lauf, 0, None)), lauf, 0)
+        l = grib_werte(laden(v1_url("CLON", lauf, 0, None)), lauf, 0)
         # CLAT/CLON in Grad; falls in Radiant geliefert, umrechnen
         if np.nanmax(np.abs(b)) <= math.pi:
             b, l = np.degrees(b), np.degrees(l)
@@ -576,13 +647,13 @@ def dicke_aufbereiten(ziel1: Path | None, ziel2: Path | None, lauf_zeit: dt.date
     eintrag1 = eintrag2 = None
     if ok1:
         g = dicke_schreiben(ziel1, lauf_zeit, ebenen, b1, len(stunden))
-        eintrag1 = {"datei": ziel1.name, "groesse": g, "sha256": hashlib.sha256(ziel1.read_bytes()).hexdigest()}
+        eintrag1 = {"datei": ziel1.name, "groesse": g, "sha256": sha256_datei(ziel1)}
         print(f"{ziel1}: {g / 1e6:.2f} MB", flush=True)
     if ok2:
         try:
             g = dicke2_schreiben(ziel2, lauf_zeit, ebenen, namen2, b2, len(stunden))
-            eintrag2 = {"datei": ziel2.name, "groesse": g, "sha256": hashlib.sha256(ziel2.read_bytes()).hexdigest(),
-                        "felder": namen2}
+            eintrag2 = {"datei": ziel2.name, "groesse": g, "sha256": sha256_datei(ziel2),
+                        "felder": namen2, "fehlende_stunden": fehlend.copy()}
             print(f"{ziel2}: {g / 1e6:.2f} MB, Felder {', '.join(namen2)}", flush=True)
         except Exception as fehler:  # noqa: BLE001
             print(f"Zusatzdatei Dicke2 übersprungen: {fehler}", flush=True)
@@ -724,7 +795,8 @@ def boden_aufbereiten(ziel: Path, lauf_zeit: dt.datetime, ebenen: list["Ebene"],
     if fehlend:
         print(f"Bodenwetter: fehlende Felder (Stunden) {fehlend}", flush=True)
     print(f"{ziel}: {groesse / 1e6:.2f} MB, {len(fein)} Kacheln", flush=True)
-    return {"datei": ziel.name, "groesse": groesse, "sha256": hashlib.sha256(ziel.read_bytes()).hexdigest()}
+    return {"datei": ziel.name, "groesse": groesse, "sha256": sha256_datei(ziel),
+            "fehlende_stunden": fehlend.copy()}
 
 
 def felder_pruefen(lauf: str) -> None:
@@ -765,7 +837,7 @@ def main() -> None:
     p.add_argument("--boden", type=Path, help="zusätzlich die Datei MSBODEN1 (T_2M, RELHUM_2M, U/V_10M, VMAX_10M) schreiben")
     a = p.parse_args()
 
-    beginn = time.time()
+    beginn = time.monotonic()
     v1 = a.quelle == "v1"
     lauf = a.lauf or (v1_neuester_lauf() if v1 else neuester_lauf())
     if a.nur_lauf:
@@ -789,7 +861,7 @@ def main() -> None:
         print(f"Dreiecksgitter: {gitter.anzahl} Zellen, {fehlend} Knoten außerhalb", flush=True)
 
         def feld(param: str, t: int, k: int):
-            return grib_werte(laden(v1_url(param, lauf, t, k)))
+            return grib_werte(laden(v1_url(param, lauf, t, k)), lauf, t)
 
         def ausschnitt(f, n: int, e: Ebene, mittel: bool) -> np.ndarray:
             return e.zusammenfassen(auf_ebene(f, indizes[n]), mittel)
@@ -798,19 +870,14 @@ def main() -> None:
             # 2D-Felder im neuen Schema ohne Ebenenangabe (wie CLAT/CLON, für CLCH … TQI bewährt); für die Felder von
             # MSDICKE2 gilt der Weg aus dem Verzeichnis (v1_pfad), falls dort einer gefunden wurde
             weg = wege2d.get(param, "")
-            return grib_werte(laden(f"{QUELLE_V1}/{param}{weg}/r/{v1_lauf(lauf)}/s/PT{t:03d}H00M.grib2", warten_404=warten))
+            return grib_werte(laden(f"{QUELLE_V1}/{param}{weg}/r/{v1_lauf(lauf)}/s/PT{t:03d}H00M.grib2",
+                                    warten_404=warten), lauf, t)
 
         def vorhanden(param: str) -> bool:
-            try:
-                wege2d[param] = v1_pfad(param)
-                liste = laden(f"{QUELLE_V1}/{param}{wege2d[param]}/r/{v1_lauf(lauf)}/s/", warten_404=1).decode()
-                return "PT001H00M.grib2" in liste
-            except Exception:  # noqa: BLE001
-                wege2d.pop(param, None)
-                return False
+            return v1_produkt_vorhanden(param, lauf, wege2d)
     else:
         def feld(param: str, t: int, k: int):
-            return grib_feld(laden(datei_url(lauf, param.lower(), t, k)))
+            return grib_feld(laden(datei_url(lauf, param.lower(), t, k)), lauf, t)
 
         def ausschnitt(f, n: int, e: Ebene, mittel: bool) -> np.ndarray:
             return e.ausschneiden(f[0], f[1], f[2], mittel)
@@ -818,7 +885,7 @@ def main() -> None:
         def feld2d(param: str, t: int, warten: int = 10):
             p2 = param.lower()
             return grib_feld(laden(f"{QUELLE}/{lauf[8:10]}/{p2}/icon-d2_germany_regular-lat-lon_single-level_"
-                                   f"{lauf}_{t:03d}_2d_{p2}.grib2.bz2", warten_404=warten))
+                                   f"{lauf}_{t:03d}_2d_{p2}.grib2.bz2", warten_404=warten), lauf, t)
 
         def vorhanden(param: str) -> bool:
             try:
@@ -842,7 +909,7 @@ def main() -> None:
             url = (v1_url(param, lauf, t, None) if ebene is None
                    else f"{QUELLE_V1}/{param}{ebene}/r/{v1_lauf(lauf)}/s/PT{t:03d}H00M.grib2")
             try:
-                w = grib_werte(laden(url, warten_404=1))
+                w = grib_werte(laden(url, warten_404=1), lauf, t)
                 boden_weg.setdefault(param, 0 if ebene is None else 1)
                 return w
             except Exception as f:  # noqa: BLE001
@@ -876,11 +943,15 @@ def main() -> None:
             w = np.stack([ausschnitt(f, n, e, True) for f in felder], axis=-1)
             u8 = np.where(np.isnan(w), FEHLT, np.clip(np.round(w / STUFE) * STUFE, 0, 100)).astype(np.uint8)
             bloecke.append(zlib.compress(u8.tobytes(), 9))
-        print(f"  Stunde {t:2d} fertig ({time.time() - beginn:.0f} s)", flush=True)
+        print(f"  Lauf {lauf} · Feld CLC · Vorhersagestunde {t:02d} · {len(felder)} Flächen · "
+              f"Dauer {time.monotonic() - stundenbeginn:.1f} s", flush=True)
         return bloecke
 
     pool_innen = pool
-    wolkenbloecke = [b for t in stunden for b in stunde_laden(t)]
+    wolkenbloecke = []
+    for t in stunden:
+        stundenbeginn = time.monotonic()
+        wolkenbloecke.extend(stunde_laden(t))
 
     # Datei schreiben: Kopf, Inhaltsverzeichnis, Blöcke
     lauf_zeit = dt.datetime.strptime(lauf, "%Y%m%d%H").replace(tzinfo=dt.timezone.utc)
@@ -923,23 +994,27 @@ def main() -> None:
 
     if a.json:
         beschreibung = {
-            "lauf": lauf,
-            "lauf_utc": lauf_zeit.isoformat(),
-            "stunden": len(stunden),
-            "datei": a.ziel.name,
-            "groesse": groesse,
-            "sha256": hashlib.sha256(a.ziel.read_bytes()).hexdigest(),
+            "schema": 1,
+            "vollstaendig": True,
+            # Eine einzelne Nachprüfung nach einem 404 kann eine später eingetroffene Ergänzung aufnehmen;
+            # der Workflow setzt dafür beim Folgeaufruf ein Flag, das jede weitere Wiederholung verhindert.
+            "nachpruefen": WARTEZEIT["dateien"] > 0 or bool(OPTIONAL_FEHLT),
+            "fehlende_optionale_produkte": sorted(OPTIONAL_FEHLT),
+            **manifest_eintrag(a.ziel, lauf, len(stunden)),
         }
         if dicke:
-            beschreibung["dicke"] = dicke
+            beschreibung["dicke"] = manifest_eintrag(a.dicke, lauf, len(stunden), dicke)
         if dicke2:
-            beschreibung["dicke2"] = dicke2
+            beschreibung["dicke2"] = manifest_eintrag(a.dicke2, lauf, len(stunden), dicke2)
         if boden:
-            beschreibung["boden"] = boden
-        a.json.write_text(json.dumps(beschreibung, indent=2), encoding="utf-8")
+            beschreibung["boden"] = manifest_eintrag(a.boden, lauf, len(stunden), boden)
+        a.json.parent.mkdir(parents=True, exist_ok=True)
+        json_teil = a.json.with_suffix(a.json.suffix + ".part")
+        json_teil.write_text(json.dumps(beschreibung, indent=2), encoding="utf-8")
+        json_teil.replace(a.json)
     je_stunde = sum(len(b) for b in wolkenbloecke) / len(stunden)
     print(f"{a.ziel}: {groesse / 1e6:.1f} MB, je Stunde {je_stunde / 1e3:.0f} kB, Höhen "
-          f"{sum(len(b) for b in hoehenbloecke) / 1e6:.1f} MB, {time.time() - beginn:.0f} s")
+          f"{sum(len(b) for b in hoehenbloecke) / 1e6:.1f} MB, {time.monotonic() - beginn:.0f} s")
     print(f"Wartezeit auf fehlende DWD-Dateien: {WARTEZEIT['minuten']} min bei {WARTEZEIT['dateien']} Dateien, "
           f"{WARTEZEIT['wiederholungen']} Wiederholungen nach Fehlern", flush=True)
 

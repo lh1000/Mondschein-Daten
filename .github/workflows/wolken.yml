@@ -15,6 +15,11 @@ on:
   schedule:
     - cron: "20 */6 * * *"
   workflow_dispatch:
+    inputs:
+      ergaenzungen_nachladen:
+        description: "Denselben Modelllauf erneut prüfen und verfügbare Ergänzungen aufnehmen"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -30,6 +35,7 @@ jobs:
     timeout-minutes: 100
     outputs:
       lauf: ${{ steps.pruefen.outputs.lauf }}
+      nachpruefen: ${{ steps.veroeffentlichen.outputs.nachpruefen }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -51,11 +57,106 @@ jobs:
           quelle=v1
           neu=$(python wetter/icon_d2.py --nur-lauf --quelle v1) || { quelle=alt; neu=$(python wetter/icon_d2.py --nur-lauf --quelle alt); }
           echo "quelle=$quelle" >> "$GITHUB_OUTPUT"
-          alt=$(gh release download wolken --pattern wolken.json --output - 2>/dev/null \
-                | python -c "import json,sys; print(json.load(sys.stdin)['lauf'])" 2>/dev/null || true)
+          manifest=''
+          if release_json=$(gh api "repos/${{ github.repository }}/releases/tags/wolken" 2>&1); then
+            if gh release download wolken --pattern wolken.json --output wolken-vorher.json; then
+              manifest=$(cat wolken-vorher.json)
+            else
+              release_assets=$(gh api "repos/${{ github.repository }}/releases/tags/wolken" --jq '[.assets[] | {name,size,digest}]')
+              active=$(ASSETS="$release_assets" python - <<'PY'
+          import json, os
+          print("ja" if any(a.get("name") == "wolken.json" for a in json.loads(os.environ["ASSETS"])) else "nein")
+          PY
+              )
+              if [ "$active" = ja ]; then
+                echo "::error:: Aktiver Manifest ist in der Release-API vorhanden; Downloadfehler wird nicht als Verlust behandelt."
+                exit 1
+              fi
+              backup=$(ASSETS="$release_assets" python - <<'PY'
+          import json, os
+          print("ja" if any(a.get("name") == "wolken.json.prev" for a in json.loads(os.environ["ASSETS"])) else "nein")
+          PY
+              )
+              if [ "$backup" = ja ]; then
+                echo "Aktiver Zeiger fehlt in der Release-API; prüfe den gesicherten Vorgänger."
+                if ! gh release download wolken --pattern wolken.json.prev --output wolken-vorher.json; then
+                  echo "::error:: Gesicherter Manifestzeiger steht in der API, ist aber nicht lesbar."
+                  exit 1
+                fi
+                MANIFEST="$(cat wolken-vorher.json)" ASSETS="$release_assets" python - <<'PY'
+          import json, os
+          m = json.loads(os.environ["MANIFEST"])
+          assets = {a["name"]: a for a in json.loads(os.environ["ASSETS"])}
+          entries = [m] + [m[k] for k in ("dicke", "dicke2", "boden") if k in m]
+          assert all((a := assets.get(e["datei"])) is not None and a.get("size") == e["groesse"]
+                     and a.get("digest") == "sha256:" + e["sha256"] for e in entries), "Backup zeigt nicht auf gültige Anlagen"
+          PY
+                cp wolken-vorher.json wolken.json
+                restored=no
+                for versuch in 1 2 3; do
+                  if gh release upload wolken wolken.json --clobber; then restored=yes; break; fi
+                  sleep 5
+                done
+                [ "$restored" = yes ] || { echo "::error:: Gesicherter Manifestzeiger konnte nicht restauriert werden."; exit 1; }
+                manifest=$(cat wolken.json)
+              else
+                echo "Release ohne aktiven oder vorherigen Zeiger; beginne kontrolliert mit frischem Datensatz."
+                manifest=''
+              fi
+            fi
+          else
+            case "$release_json" in
+              *"HTTP 404"*) manifest='' ;;
+              *) echo "::error:: Release-Status nicht sicher feststellbar: $release_json"; exit 1 ;;
+            esac
+          fi
+          if [ -n "$manifest" ]; then
+            MANIFEST="$manifest" python - <<'PY'
+          import json, os
+          m = json.loads(os.environ["MANIFEST"])
+          assert m.get("datei") and isinstance(m.get("groesse"), int) and m.get("sha256")
+          assert m.get("slot") in (None, "a", "b")
+          for key in ("dicke", "dicke2", "boden"):
+              if key in m:
+                  assert m[key].get("datei") and isinstance(m[key].get("groesse"), int) and m[key].get("sha256")
+          PY
+          fi
+          alt=$(printf '%s' "$manifest" | python -c "import json,sys; print(json.load(sys.stdin).get('lauf',''))" 2>/dev/null || true)
+          aktiv=$(printf '%s' "$manifest" | python -c "import json,sys; print(json.load(sys.stdin).get('slot',''))" 2>/dev/null || true)
+          slot=b
+          if [ "$aktiv" = b ]; then slot=a; fi
+          echo "slot=$slot" >> "$GITHUB_OUTPUT"
+          assets=$(gh api "repos/${{ github.repository }}/releases/tags/wolken" --jq '[.assets[] | {name,size,digest}]' 2>/dev/null || echo '[]')
+          vollstaendig=$(MANIFEST="$manifest" ASSETS="$assets" python - <<'PY'
+          import json, os
+          try:
+              m = json.loads(os.environ["MANIFEST"])
+              assets = {a["name"]: a for a in json.loads(os.environ["ASSETS"])}
+              entries = [m] + [m[k] for k in ("dicke", "dicke2", "boden") if k in m]
+              ok = m.get("schema") == 1 and m.get("vollstaendig") is True
+              ok = ok and all(e.get("lauf") == m.get("lauf") for e in entries[1:])
+              ok = ok and all(
+                  (a := assets.get(e["datei"])) is not None
+                  and a.get("size") == e.get("groesse")
+                  and a.get("digest") == "sha256:" + e.get("sha256", "")
+                  for e in entries
+              )
+              print("ja" if ok else "nein")
+          except Exception:
+              print("nein")
+          PY
+          )
           echo "Neuester Lauf: $neu, veröffentlicht: ${alt:-keiner}"
-          echo "lauf=$neu" >> "$GITHUB_OUTPUT"
-          if [ "$neu" = "$alt" ]; then echo "fertig=ja" >> "$GITHUB_OUTPUT"; fi
+          if [ -n "$alt" ] && [ "$neu" -lt "$alt" ]; then
+            echo "DWD meldet nur einen älteren vollständigen Lauf; bisheriger Stand bleibt aktiv."
+            echo "lauf=$alt" >> "$GITHUB_OUTPUT"
+            echo "fertig=ja" >> "$GITHUB_OUTPUT"
+          else
+            echo "lauf=$neu" >> "$GITHUB_OUTPUT"
+            if [ "$neu" = "$alt" ] && [ "$vollstaendig" = ja ] && [ "${{ inputs.ergaenzungen_nachladen }}" != true ]; then
+              echo "fertig=ja" >> "$GITHUB_OUTPUT"
+            fi
+          fi
 
       # Meilenstein 144a: welche 2D-Felder für MSDICKE2 bietet der DWD an (Namen und Pfade waren vorab ungeprüft)?
       # Nur Ausgabe im Protokoll; icon_d2.py lässt fehlende Felder ohnehin weg.
@@ -74,22 +175,97 @@ jobs:
             || python -W ignore wetter/icon_d2.py --quelle alt --lauf "$lauf" --ziel mondschein-wolken.bin --json wolken.json \
               --dicke mondschein-wolkendicke.bin --dicke2 mondschein-wolkendicke2.bin --boden mondschein-boden.bin
 
+      - name: Inaktiven Satz lokal prüfen
+        if: steps.pruefen.outputs.fertig != 'ja'
+        run: |
+          if [ -f wolken-vorher.json ]; then
+            mkdir -p wolken-vorher
+            mapfile -t vorherige < <(python - <<'PY'
+          import json
+          old = json.load(open("wolken-vorher.json"))
+          new = json.load(open("wolken.json"))
+          if old.get("lauf") == new.get("lauf"):
+              for key in ("dicke", "dicke2", "boden"):
+                  if key in old:
+                      print(old[key]["datei"])
+          PY
+            )
+            for name in "${vorherige[@]}"; do
+              gh release download wolken --pattern "$name" --dir wolken-vorher
+            done
+          fi
+          python wetter/slotten.py --slot "${{ steps.pruefen.outputs.slot }}" --vorher wolken-vorher.json \
+            --vorher-dir wolken-vorher > wolken-assets.txt
+
       - name: Veröffentlichen
+        id: veroeffentlichen
         if: steps.pruefen.outputs.fertig != 'ja'
         run: |
           if ! gh release view wolken > /dev/null 2>&1; then
             gh release create wolken --title "Wolken (ICON-D2, laufend aktualisiert)" --prerelease --latest=false \
               --notes "Wird alle 3 Stunden ersetzt. Daten: Deutscher Wetterdienst, CC BY 4.0, verändert."
           fi
-          # Erst die Datei, dann die Beschreibung: wolken.json zeigt nie auf eine fehlende Datei
-          gh release upload wolken mondschein-wolken.bin --clobber
-          # Zusatzdatei Dicke (Meilenstein 78, optional): nur, wenn icon_d2.py sie geschrieben hat
-          if [ -f mondschein-wolkendicke.bin ]; then gh release upload wolken mondschein-wolkendicke.bin --clobber; fi
-          # Zusatzdatei Dicke 2 (Mondschein Meilenstein 144a, optional, mehr Felder): bleibt neben MSDICKE1, bis alle App-Stände sie lesen
-          if [ -f mondschein-wolkendicke2.bin ]; then gh release upload wolken mondschein-wolkendicke2.bin --clobber; fi
-          # Zusatzdatei Bodenwetter (Meilenstein 83, optional): nur, wenn icon_d2.py sie geschrieben hat
-          if [ -f mondschein-boden.bin ]; then gh release upload wolken mondschein-boden.bin --clobber; fi
-          gh release upload wolken wolken.json --clobber
+          if [ -f wolken-vorher.json ]; then
+            cp wolken-vorher.json wolken.json.prev
+            backup=no
+            for versuch in 1 2 3; do
+              if gh release upload wolken wolken.json.prev --clobber; then backup=yes; break; fi
+              sleep 5
+            done
+            [ "$backup" = yes ] || exit 1
+          fi
+          # Der inaktive Slot wird überschrieben. Der aktive Slot bleibt bis zum Manifestwechsel vollständig nutzbar.
+          mapfile -t slot_assets < wolken-assets.txt
+          uploaded=no
+          for versuch in 1 2 3; do
+            if gh release upload wolken "${slot_assets[@]}" --clobber; then uploaded=yes; break; fi
+            sleep 5
+          done
+          [ "$uploaded" = yes ] || exit 1
+
+          # Vor dem Zeigerwechsel die vom Release-API bestätigten Größen und Prüfsummen vergleichen.
+          release_assets=$(gh api "repos/${{ github.repository }}/releases/tags/wolken" --jq '[.assets[] | {name,size,digest}]')
+          MANIFEST="$(cat wolken.json)" ASSETS="$release_assets" python - <<'PY'
+          import json, os
+          m = json.loads(os.environ["MANIFEST"])
+          assets = {a["name"]: a for a in json.loads(os.environ["ASSETS"])}
+          entries = [m] + [m[k] for k in ("dicke", "dicke2", "boden") if k in m]
+          assert all(
+              (a := assets.get(e["datei"])) is not None
+              and a.get("size") == e["groesse"]
+              and a.get("digest") == "sha256:" + e["sha256"]
+              for e in entries
+          ), "Release-Assets stimmen nicht mit dem lokalen Manifest überein"
+          PY
+
+          # Der Manifestwechsel ist der Commit-Punkt. Bei Fehler wird der gesicherte alte Zeiger zurückgespielt.
+          uploaded=no
+          for versuch in 1 2 3; do
+            if gh release upload wolken wolken.json --clobber; then uploaded=yes; break; fi
+            sleep 5
+          done
+          if [ "$uploaded" != yes ]; then
+            if [ -f wolken-vorher.json ]; then
+              cp wolken-vorher.json wolken.json
+              for versuch in 1 2 3; do
+                if gh release upload wolken wolken.json --clobber; then break; fi
+                sleep 5
+              done
+            fi
+            exit 1
+          fi
+
+          # Feste Namen für ältere App-Versionen; neue Clients lesen die unveränderlichen Slots aus wolken.json.
+          for alias in mondschein-wolken.bin mondschein-wolkendicke.bin mondschein-wolkendicke2.bin mondschein-boden.bin; do
+            if [ -f "$alias" ]; then
+              for versuch in 1 2 3; do
+                if gh release upload wolken "$alias" --clobber; then break; fi
+                sleep 5
+              done
+            fi
+          done
+          nachpruefen=$(python -c "import json; print('true' if json.load(open('wolken.json')).get('nachpruefen') else 'false')")
+          echo "nachpruefen=$nachpruefen" >> "$GITHUB_OUTPUT"
 
       # GitHub schaltet geplante Läufe nach 60 Tagen ohne Änderung am Repo ab
       - name: Wach halten
@@ -113,7 +289,26 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       LAUF: ${{ needs.wolken.outputs.lauf }}
     steps:
+      - name: Einmalig Ergänzungen nachprüfen
+        id: nachholen
+        if: needs.wolken.outputs.nachpruefen == 'true' && inputs.ergaenzungen_nachladen != true
+        run: |
+          echo "Warte 10 Minuten auf verspätete optionale DWD-Produkte; es folgt genau ein Nachlauf."
+          sleep 600
+          gestartet=no
+          for versuch in 1 2 3; do
+            if gh workflow run wolken.yml --repo "${{ github.repository }}" --ref "${{ github.ref_name }}" \
+              -f ergaenzungen_nachladen=true; then gestartet=yes; break; fi
+            sleep 5
+          done
+          if [ "$gestartet" = yes ]; then
+            echo "queued=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning:: Nachlauf für verspätete DWD-Ergänzungen konnte nicht gestartet werden; der reguläre Wecker läuft weiter."
+          fi
+
       - name: Warten auf den nächsten DWD-Lauf
+        if: steps.nachholen.outputs.queued != 'true'
         run: |
           jetzt=$(date -u +%s)
           if [ -n "$LAUF" ]; then
@@ -131,10 +326,12 @@ jobs:
           sleep $warten
 
       - name: Nächsten Lauf starten
+        if: steps.nachholen.outputs.queued != 'true'
         run: gh api -X POST "repos/${{ github.repository }}/actions/workflows/wolken.yml/dispatches" -f ref="${{ github.ref_name }}"
 
       # Der Zeitplan von „Sichtzeiten“ kommt bei GitHub oft stundenlang verspätet; so prüft er spätestens alle 3 h
       # die fehlenden Tage (ohne Aufträge endet er nach dem kurzen Plan-Job).
       - name: Sichtzeiten anstoßen
+        if: steps.nachholen.outputs.queued != 'true'
         continue-on-error: true
         run: gh api -X POST "repos/${{ github.repository }}/actions/workflows/sichtzeiten.yml/dispatches" -f ref="${{ github.ref_name }}"
